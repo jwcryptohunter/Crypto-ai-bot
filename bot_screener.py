@@ -24,6 +24,15 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
+
+# Zona waktu WIB (UTC+7). Server GitHub/Codespace memakai UTC,
+# jadi jam di pesan harus dikonversi supaya sesuai jam Indonesia.
+WIB = timezone(timedelta(hours=7))
+
+
+def jam_wib():
+    return datetime.now(WIB).strftime("%Y-%m-%d %H:%M WIB")
 
 # ------------------------------------------------------------
 # PERSIAPAN TERMINAL (UTF-8 supaya emoji tidak error di Windows)
@@ -53,6 +62,10 @@ MIN_SKOR = 4                    # hanya tampilkan kandidat skor >= 4 dari 5
 JUMLAH_KANDIDAT = 5             # maksimal kandidat per arah (long/short)
 JEDA_REQUEST = 0.15             # jeda antar request (detik)
 
+# Kalau tidak ada kandidat sama sekali, kirim pesan ke Telegram atau tidak?
+# False = diam saja (supaya tidak spam tiap jam saat jalan otomatis)
+KIRIM_JIKA_KOSONG = False
+
 # Koin yang tidak perlu dipantau (stablecoin, dll.)
 KECUALIKAN = {"USDCUSDT", "USDEUSDT", "FDUSDUSDT", "DAIUSDT", "TUSDUSDT"}
 
@@ -61,11 +74,12 @@ KECUALIKAN = {"USDCUSDT", "USDEUSDT", "FDUSDUSDT", "DAIUSDT", "TUSDUSDT"}
 # 1. AMBIL DATA DARI BYBIT
 # ============================================================
 _domain_aktif = None
+_diblokir = False   # True jika Bybit menolak IP server (HTTP 403/451)
 
 
 def bybit_get(path, params):
     """Panggil API publik Bybit. Coba ulang & ganti domain jika gagal."""
-    global _domain_aktif
+    global _domain_aktif, _diblokir
     domains = [_domain_aktif] if _domain_aktif else BYBIT_DOMAINS
     query = urllib.parse.urlencode(params)
 
@@ -82,6 +96,7 @@ def bybit_get(path, params):
                 print(f"[ERROR] Bybit: {data.get('retMsg')} ({path})")
             except urllib.error.HTTPError as e:
                 if e.code in (403, 451):
+                    _diblokir = True
                     print(f"[PERINGATAN] {domain} diblokir (HTTP {e.code}), coba domain lain...")
                 elif e.code == 429:
                     print("[PERINGATAN] Rate limit, tunggu 5 detik...")
@@ -285,10 +300,17 @@ def format_uang(n):
     return f"${n:.0f}"
 
 
+def format_funding(n):
+    """Funding rate 4 desimal; nilai sangat kecil ditulis 0 (bukan -0.000%)."""
+    if abs(n) < 0.00005:
+        return "0.0000%"
+    return f"{n:+.4f}%"
+
+
 def format_pesan(longs, shorts, btc_naik, jumlah_dicek):
     """Susun pesan Telegram (HTML)."""
     p = "🔎 <b>WATCHLIST SCREENER BYBIT</b>\n"
-    p += f"📅 {time.strftime('%Y-%m-%d %H:%M')}\n"
+    p += f"📅 {jam_wib()}\n"
     p += f"₿ BTC 1h: {'🟢 naik' if btc_naik else '🔴 turun'} | dicek {jumlah_dicek} koin\n\n"
 
     def blok(judul, daftar):
@@ -299,7 +321,7 @@ def format_pesan(longs, shorts, btc_naik, jumlah_dicek):
             s += (f"{i}. <b>{k['simbol']}</b> {format_harga(k['harga'])} "
                   f"({k['change24']:+.1f}%) skor {k['skor']}/5\n")
             s += (f"   ATR1h {k['atr_persen']:.1f}% | {format_uang(k['turnover'])} | "
-                  f"funding {k['funding']:+.3f}%\n")
+                  f"funding {format_funding(k['funding'])}\n")
             s += f"   ✅ {', '.join(k['alasan'])}\n"
         return s + "\n"
 
@@ -343,7 +365,16 @@ def main():
     # Langkah 1: daftar koin likuid
     tickers = ambil_tickers()
     if not tickers:
-        print("[GAGAL] Tidak bisa ambil data Bybit. Cek koneksi / coba lagi.")
+        if _diblokir:
+            # Bybit memblokir IP server di AS dan sebagian IP cloud.
+            # Kirim peringatan ke Telegram supaya langsung ketahuan.
+            print("[GAGAL] Bybit memblokir IP server ini (HTTP 403).")
+            kirim_telegram("⚠️ <b>Screener gagal</b>\n"
+                           f"📅 {jam_wib()}\n"
+                           "Bybit memblokir IP server yang menjalankan bot (HTTP 403). "
+                           "Jalankan bot dari server/HP di Asia.")
+        else:
+            print("[GAGAL] Tidak bisa ambil data Bybit. Cek koneksi / coba lagi.")
         sys.exit(1)
     likuid = [t for t in tickers if t["turnover"] >= MIN_TURNOVER_24H]
     likuid.sort(key=lambda t: t["turnover"], reverse=True)
@@ -400,6 +431,10 @@ def main():
     print(pesan.replace("<b>", "").replace("</b>", "").replace("<i>", "")
                .replace("</i>", "").replace("&amp;", "&"))
     print("=" * 50 + "\n")
+
+    if not longs and not shorts and not KIRIM_JIKA_KOSONG:
+        print("[INFO] Tidak ada kandidat, pesan Telegram tidak dikirim.")
+        return
     kirim_telegram(pesan)
 
 

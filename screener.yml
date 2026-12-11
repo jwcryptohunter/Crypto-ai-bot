@@ -1,0 +1,33 @@
+# Simpan di repo sebagai: .github/workflows/screener.yml
+name: Bot Screener Bybit
+
+on:
+schedule:
+# Tiap jam di menit ke-7 (jam pas seperti :00 sering telat karena antrean GitHub)
+- cron: "7 * * * *"
+workflow_dispatch: # tombol "Run workflow" untuk tes manual
+
+# Jangan jalan dobel kalau run sebelumnya belum selesai
+concurrency:
+group: screener
+cancel-in-progress: false
+
+jobs:
+run-screener:
+runs-on: ubuntu-latest
+timeout-minutes: 10
+steps:
+- name: Ambil kode dari repo
+uses: actions/checkout@v4
+
+- name: Siapkan Python
+uses: actions/setup-python@v5
+with:
+python-version: "3.12"
+
+# Bot hanya pakai library bawaan Python, jadi tidak perlu pip install
+- name: Jalankan screener
+env:
+TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+run: python bot_screener.py
