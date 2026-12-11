@@ -11,8 +11,29 @@ Cara menjalankan:
 """
 
 import json
+import os
 import sys
 import time
+
+# ------------------------------------------------------------------
+# PERSIAPAN TERMINAL
+# - Paksa output UTF-8 supaya karakter garis tabel (┌─┐) tidak error
+# - Aktifkan warna ANSI di Windows (os.system("") adalah trik bawaan)
+# ------------------------------------------------------------------
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+if os.name == "nt":
+    os.system("")
+
+# Kode warna ANSI (dimatikan otomatis jika output bukan terminal)
+PAKAI_WARNA = sys.stdout.isatty()
+HIJAU = "\033[92m" if PAKAI_WARNA else ""
+MERAH = "\033[91m" if PAKAI_WARNA else ""
+KUNING = "\033[93m" if PAKAI_WARNA else ""
+TEBAL = "\033[1m" if PAKAI_WARNA else ""
+RESET = "\033[0m" if PAKAI_WARNA else ""
 
 # ------------------------------------------------------------------
 # IMPORT HTTP CLIENT
@@ -262,7 +283,131 @@ def tampilkan_tabel(hasil, ambang_volume, ambang_mcap, total_token):
 
 
 # ------------------------------------------------------------------
-# 5. PROGRAM UTAMA
+# 5. TABEL "TOP 10 TOKEN TERKREDIBEL" (format kotak Unicode)
+# ------------------------------------------------------------------
+def format_volume(n):
+    """Format volume singkat: $28.5B, $812.3M, $45.2K."""
+    if n is None or n <= 0:
+        return "N/A"
+    for batas, akhiran in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if n >= batas:
+            return f"${n / batas:.1f}{akhiran}"
+    return f"${n:.0f}"
+
+
+def format_harga_ringkas(n):
+    """Format harga rapi: $67,234 untuk harga besar, desimal untuk token murah."""
+    if n is None or n <= 0:
+        return "N/A"
+    if n >= 1000:
+        return f"${n:,.0f}"
+    if n >= 1:
+        return f"${n:,.2f}"
+    if n >= 0.01:
+        return f"${n:.4f}"
+    return f"${n:.6f}"
+
+
+def tampilkan_top10(data, hasil):
+    """
+    Tampilkan 10 token dengan skor tertinggi dalam tabel kotak.
+    - data  : data mentah dari CoinGecko (dipakai sebagai cadangan
+              jika ada field yang kosong di 'hasil')
+    - hasil : list hasil analisis yang sudah diurutkan berdasarkan skor
+    """
+    if not hasil:
+        print("[INFO] Tidak ada hasil analisis untuk ditampilkan.")
+        return
+
+    # Buat indeks data mentah berdasarkan simbol untuk mengisi data yang hilang
+    cadangan = {}
+    for t in data or []:
+        if isinstance(t, dict) and t.get("symbol"):
+            cadangan.setdefault(str(t["symbol"]).upper(), t)
+
+    # Definisi kolom: (judul, lebar, perataan)  c=tengah, l=kiri, r=kanan
+    kolom = [
+        ("No.", 5, "c"),
+        ("Token", 8, "l"),
+        ("Harga", 13, "r"),
+        ("Volume 24h", 12, "r"),
+        ("Change", 9, "r"),
+        ("Skor", 6, "c"),
+    ]
+
+    def rata(teks, lebar, mode):
+        """Ratakan teks (tanpa kode warna) sesuai lebar kolom."""
+        teks = str(teks)
+        if len(teks) > lebar - 2:                 # potong jika terlalu panjang
+            teks = teks[: lebar - 3] + "…"
+        isi = lebar - 2                           # sisakan 1 spasi kiri & kanan
+        if mode == "c":
+            teks = teks.center(isi)
+        elif mode == "r":
+            teks = teks.rjust(isi)
+        else:
+            teks = teks.ljust(isi)
+        return f" {teks} "
+
+    def garis(kiri, tengah, kanan):
+        return kiri + tengah.join("─" * l for _, l, _ in kolom) + kanan
+
+    def baris(sel, warna=None):
+        """Cetak 1 baris. 'warna' = dict {index_kolom: kode_warna}."""
+        warna = warna or {}
+        bagian = []
+        for i, ((_, lebar, mode), v) in enumerate(zip(kolom, sel)):
+            teks = rata(v, lebar, mode)
+            if i in warna and warna[i]:
+                teks = warna[i] + teks + RESET    # warna dipasang SETELAH padding
+            bagian.append(teks)
+        return "│" + "│".join(bagian) + "│"
+
+    lebar_total = len(garis("┌", "┬", "┐"))
+    print()
+    print(f"{TEBAL}{'TOP 10 TOKEN TERKREDIBEL'.center(lebar_total)}{RESET}")
+    print(garis("┌", "┬", "┐"))
+    print(baris([k[0] for k in kolom]))
+    print(garis("├", "┼", "┤"))
+
+    for no, h in enumerate(hasil[:10], start=1):
+        try:
+            simbol = str(h.get("simbol") or "?").upper()
+            mentah = cadangan.get(simbol, {})
+
+            # Ambil nilai; jika kosong pakai data mentah
+            harga = h.get("harga") or angka(mentah.get("current_price"), None)
+            volume = h.get("volume") or angka(mentah.get("total_volume"), None)
+            perubahan = h.get("perubahan")
+            if perubahan is None and mentah.get("price_change_percentage_24h") is not None:
+                perubahan = angka(mentah.get("price_change_percentage_24h"), None)
+            skor = h.get("skor", 0)
+
+            # Teks & warna kolom Change
+            if perubahan is None:
+                teks_change, warna_change = "N/A", KUNING
+            else:
+                teks_change = f"{perubahan:+.1f}%"
+                warna_change = HIJAU if perubahan > 0 else MERAH if perubahan < 0 else ""
+
+            print(baris(
+                [no, simbol, format_harga_ringkas(harga), format_volume(volume),
+                 teks_change, skor],
+                warna={4: warna_change},
+            ))
+        except Exception as e:
+            # Jika satu baris bermasalah, tabel tetap lanjut
+            print(baris([no, "ERROR", "-", "-", "-", "-"]))
+            print(f"  [PERINGATAN] Data token ke-{no} tidak lengkap: {e}")
+
+    print(garis("└", "┴", "┘"))
+    if len(hasil) < 10:
+        print(f"[INFO] Hanya {len(hasil)} token tersedia.")
+    print()
+
+
+# ------------------------------------------------------------------
+# 6. PROGRAM UTAMA
 # ------------------------------------------------------------------
 def main():
     print("\n=== BOT ANALISIS CRYPTO ===")
@@ -277,6 +422,7 @@ def main():
     try:
         hasil, ambang_volume, ambang_mcap = analisis(data)
         tampilkan_tabel(hasil, ambang_volume, ambang_mcap, len(data))
+        tampilkan_top10(data, hasil)   # tabel baru: Top 10 Token Terkredibel
     except Exception as e:
         print(f"[ERROR] Terjadi kesalahan saat analisis: {type(e).__name__}: {e}")
         sys.exit(1)
