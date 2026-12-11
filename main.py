@@ -11,10 +11,19 @@ Cara menjalankan:
     python main.py
 """
 
+import html
 import json
 import os
 import sys
 import time
+from datetime import datetime, timedelta, timezone
+
+# Server GitHub memakai jam UTC, jadi waktu dikonversi ke WIB (UTC+7)
+WIB = timezone(timedelta(hours=7))
+
+
+def jam_wib(fmt="%Y-%m-%d %H:%M"):
+    return datetime.now(WIB).strftime(fmt) + " WIB"
 
 # ------------------------------------------------------------------
 # KONFIGURASI TELEGRAM (dari environment variables - AMAN!)
@@ -77,6 +86,28 @@ BATAS_TOP_VOLUME = 0.20
 BATAS_TOP_MCAP = 0.30
 STABIL_MIN = -10.0
 STABIL_MAX = 20.0
+
+# ------------------------------------------------------------------
+# FILTER TAMPILAN
+# Stablecoin (USDT, USDC, ...) dan token wrapped/staked (WBTC, stETH, ...)
+# tetap dihitung skornya, tapi TIDAK ditampilkan di Top 10 & Telegram,
+# karena tidak berguna untuk dipilih sebagai koin trading.
+# Ubah ke False kalau ingin menampilkan semuanya.
+# ------------------------------------------------------------------
+SEMBUNYIKAN_STABLE_WRAPPED = True
+SIMBOL_DISEMBUNYIKAN = {
+    # Stablecoin & token yang dipatok ke dolar/aset riil
+    "USDT", "USDC", "DAI", "USDE", "USDS", "FDUSD", "TUSD", "PYUSD", "USD1",
+    "USDD", "BUSD", "RLUSD", "USDTB", "USD0", "GHO", "FRAX", "LUSD", "CRVUSD",
+    "SUSDE", "SUSDS", "BSC-USD", "BUIDL", "USYC", "OUSG", "USTB", "USDF",
+    "USDG", "USDX", "EURC", "FIGR_HELOC",
+    # Versi wrapped / staked dari koin lain (duplikat BTC, ETH, SOL, BNB)
+    "WBTC", "WETH", "STETH", "WSTETH", "WEETH", "EETH", "CBBTC", "RETH",
+    "METH", "WBETH", "CBETH", "LBTC", "SOLVBTC", "CLBTC", "BTCB", "TBTC",
+    "JITOSOL", "MSOL", "BNSOL", "JUPSOL", "BBSOL", "WBNB", "EZETH", "RSETH",
+    "WBT",
+}
+KATA_DISEMBUNYIKAN = ("wrapped", "staked", "bridged", "usd")
 # ------------------------------------------------------------------
 # 1. AMBIL DATA DARI COINGECKO
 # ------------------------------------------------------------------
@@ -211,7 +242,26 @@ def analisis(data):
 
     hasil.sort(key=lambda x: (x["skor"], x["volume"]), reverse=True)
     return hasil, ambang_volume, ambang_mcap
-  # ------------------------------------------------------------------
+
+
+def layak_trading(h):
+    """
+    False jika token adalah stablecoin atau versi wrapped/staked.
+    Dicek dari: daftar simbol, kata di nama, atau harga yang menempel di $1.
+    """
+    simbol = h.get("simbol", "").upper()
+    nama = h.get("nama", "").lower()
+    if simbol in SIMBOL_DISEMBUNYIKAN:
+        return False
+    if any(kata in nama for kata in KATA_DISEMBUNYIKAN):
+        return False
+    perubahan = h.get("perubahan")
+    if 0.985 <= h.get("harga", 0) <= 1.015 and perubahan is not None and abs(perubahan) < 1:
+        return False   # harga diam di $1 = hampir pasti stablecoin
+    return True
+
+
+# ------------------------------------------------------------------
 # 4. TAMPILKAN TABEL DI TERMINAL
 # ------------------------------------------------------------------
 def tampilkan_tabel(hasil, ambang_volume, ambang_mcap, total_token):
@@ -236,7 +286,7 @@ def tampilkan_tabel(hasil, ambang_volume, ambang_mcap, total_token):
 
     print("=" * lebar_total)
     print(f"TOP {JUMLAH_TAMPIL} TOKEN BERDASARKAN SKOR KREDIBILITAS".center(lebar_total))
-    print(time.strftime("Waktu: %Y-%m-%d %H:%M:%S").center(lebar_total))
+    print(f"Waktu: {jam_wib('%Y-%m-%d %H:%M:%S')}".center(lebar_total))
     print("=" * lebar_total)
     print(f"Token dianalisis     : {total_token}")
     print(f"Ambang volume top 20%: {format_uang(ambang_volume)}")
@@ -371,7 +421,9 @@ def tampilkan_top10(data, hasil):
     if len(hasil) < 10:
         print(f"[INFO] Hanya {len(hasil)} token tersedia.")
     print()
-  # ------------------------------------------------------------------
+
+
+# ------------------------------------------------------------------
 # 6. KIRIM NOTIFIKASI KE TELEGRAM
 # ------------------------------------------------------------------
 def kirim_telegram(pesan):
@@ -414,40 +466,45 @@ def kirim_telegram(pesan):
         return False
 
 
-def buat_pesan_telegram(hasil, total_token):
-    """Buat pesan ringkasan untuk Telegram."""
-    tanggal = time.strftime("%Y-%m-%d %H:%M")
-
+def buat_pesan_telegram(hasil, total_token, jumlah_disembunyikan=0):
+    """Buat pesan Telegram berisi ringkasan + Top 10 token."""
     skor_100 = sum(1 for h in hasil if h["skor"] == 100)
     skor_70 = sum(1 for h in hasil if h["skor"] >= 70)
     skor_60 = sum(1 for h in hasil if h["skor"] >= 60)
 
-    top3 = hasil[:3]
-    top3_text = ""
-    for i, h in enumerate(top3, start=1):
-        simbol = h.get("simbol", "?")
+    baris_top = []
+    for i, h in enumerate(hasil[:JUMLAH_TAMPIL], start=1):
+        simbol = html.escape(h.get("simbol", "?"))     # aman untuk format HTML
         harga = format_harga_ringkas(h.get("harga"))
-        skor = h.get("skor", 0)
-        top3_text += f"{i}. <b>{simbol}</b> - {harga} (Skor: {skor})\n"
+        volume = format_volume(h.get("volume"))
+        perubahan = h.get("perubahan")
+        if perubahan is None:
+            change = "⚪ N/A"
+        else:
+            change = f"{'🟢' if perubahan > 0 else '🔴' if perubahan < 0 else '⚪'} {perubahan:+.1f}%"
+        baris_top.append(
+            f"{i}. <b>{simbol}</b> {harga} | {change}\n"
+            f"    Vol {volume} | Skor {h.get('skor', 0)}"
+        )
+    top_text = "\n".join(baris_top) if baris_top else "(tidak ada data)"
 
-    pesan = f"""
-🤖 <b>Crypto AI Bot - Analisis Harian</b>
-📅 Tanggal: {tanggal}
+    catatan_filter = ""
+    if jumlah_disembunyikan:
+        catatan_filter = f"• Disembunyikan: {jumlah_disembunyikan} stablecoin/wrapped\n"
 
-📊 <b>Ringkasan:</b>
-• Token dianalisis: {total_token}
-• Token skor 100: {skor_100}
-• Token skor 70+: {skor_70}
-• Token skor 60+: {skor_60}
-
-🏆 <b>Top 3 Token:</b>
-{top3_text}
-📈 Lihat detail lengkap di:
-github.com/jwcryptohunter/Crypto-ai-bot
-
-⚠️ <i>Disclaimer: Bukan saran investasi!</i>
-"""
-    return pesan.strip()
+    pesan = (
+        "🤖 <b>Crypto AI Bot - Analisis Harian</b>\n"
+        f"📅 {jam_wib()}\n\n"
+        "📊 <b>Ringkasan:</b>\n"
+        f"• Token dianalisis: {total_token}\n"
+        f"{catatan_filter}"
+        f"• Skor 100: {skor_100} | 70+: {skor_70} | 60+: {skor_60}\n\n"
+        f"🏆 <b>Top {JUMLAH_TAMPIL} Token:</b>\n"
+        f"{top_text}\n\n"
+        "ℹ️ Skor: Vol top 20% (+40), harga 24j -10%..+20% (+30), MCap top 30% (+30)\n"
+        "⚠️ <i>Bukan saran investasi!</i>"
+    )
+    return pesan
 
 
 # ------------------------------------------------------------------
@@ -465,11 +522,21 @@ def main():
 
     try:
         hasil, ambang_volume, ambang_mcap = analisis(data)
-        tampilkan_tabel(hasil, ambang_volume, ambang_mcap, len(data))
-        tampilkan_top10(data, hasil)
+
+        # Sembunyikan stablecoin & wrapped dari tampilan (skor tetap dihitung)
+        if SEMBUNYIKAN_STABLE_WRAPPED:
+            tampil = [h for h in hasil if layak_trading(h)]
+        else:
+            tampil = hasil
+        disembunyikan = len(hasil) - len(tampil)
+        if disembunyikan:
+            print(f"[INFO] {disembunyikan} stablecoin/wrapped disembunyikan dari daftar.\n")
+
+        tampilkan_tabel(tampil, ambang_volume, ambang_mcap, len(data))
+        tampilkan_top10(data, tampil)
 
         print("\n[INFO] Mengirim notifikasi ke Telegram...")
-        pesan = buat_pesan_telegram(hasil, len(data))
+        pesan = buat_pesan_telegram(tampil, len(data), disembunyikan)
         kirim_telegram(pesan)
 
     except Exception as e:
