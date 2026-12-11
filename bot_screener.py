@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Bot Screener Koin Futures Bybit
+===============================
+Tugas bot: MEMILIH koin yang layak dipantau, bukan membuat setup.
+Setup (entry/TP/SL) tetap dibuat manual dari chart.
+
+Alur:
+  1. Ambil semua pair USDT perpetual dari Bybit (API publik, tanpa key)
+  2. Saring koin yang likuid (turnover 24 jam besar)
+  3. Ambil candle 1h & 15m, hitung EMA, RSI, ATR, volume
+  4. Nilai tiap koin dengan checklist 5 poin, untuk arah LONG dan SHORT
+  5. Kirim daftar kandidat terbaik ke Telegram
+
+Hanya pakai library bawaan Python (tidak perlu pip install).
+Jalankan: python bot_screener.py
+"""
+
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+# ------------------------------------------------------------
+# PERSIAPAN TERMINAL (UTF-8 supaya emoji tidak error di Windows)
+# ------------------------------------------------------------
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+# ------------------------------------------------------------
+# KONFIGURASI TELEGRAM (dari environment variables)
+# ------------------------------------------------------------
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+
+# ------------------------------------------------------------
+# KONFIGURASI SCREENER (silakan diubah)
+# ------------------------------------------------------------
+# Domain API Bybit. Kalau domain pertama diblokir provider internet,
+# bot otomatis mencoba domain cadangan resmi Bybit.
+BYBIT_DOMAINS = ["https://api.bybit.com", "https://api.bytick.com"]
+
+MIN_TURNOVER_24H = 20_000_000   # minimal nilai transaksi 24 jam (USD)
+MAX_KOIN_DICEK = 40             # cek 40 koin teramai saja (hemat waktu)
+MIN_ATR_PERSEN = 0.5            # minimal gerak rata-rata per candle 1h (%)
+MIN_SKOR = 4                    # hanya tampilkan kandidat skor >= 4 dari 5
+JUMLAH_KANDIDAT = 5             # maksimal kandidat per arah (long/short)
+JEDA_REQUEST = 0.15             # jeda antar request (detik)
+
+# Koin yang tidak perlu dipantau (stablecoin, dll.)
+KECUALIKAN = {"USDCUSDT", "USDEUSDT", "FDUSDUSDT", "DAIUSDT", "TUSDUSDT"}
+
+
+# ============================================================
+# 1. AMBIL DATA DARI BYBIT
+# ============================================================
+_domain_aktif = None
+
+
+def bybit_get(path, params):
+    """Panggil API publik Bybit. Coba ulang & ganti domain jika gagal."""
+    global _domain_aktif
+    domains = [_domain_aktif] if _domain_aktif else BYBIT_DOMAINS
+    query = urllib.parse.urlencode(params)
+
+    for percobaan in range(1, 4):
+        for domain in domains:
+            url = f"{domain}{path}?{query}"
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "screener/1.0"})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    data = json.loads(r.read().decode("utf-8"))
+                if data.get("retCode") == 0:
+                    _domain_aktif = domain          # ingat domain yang berhasil
+                    return data.get("result", {})
+                print(f"[ERROR] Bybit: {data.get('retMsg')} ({path})")
+            except urllib.error.HTTPError as e:
+                if e.code in (403, 451):
+                    print(f"[PERINGATAN] {domain} diblokir (HTTP {e.code}), coba domain lain...")
+                elif e.code == 429:
+                    print("[PERINGATAN] Rate limit, tunggu 5 detik...")
+                    time.sleep(5)
+                else:
+                    print(f"[ERROR] HTTP {e.code} dari {domain}")
+            except Exception as e:
+                print(f"[ERROR] {domain}: {type(e).__name__}: {e}")
+        # kalau domain aktif gagal, kembali coba semua domain
+        domains = BYBIT_DOMAINS
+        if percobaan < 3:
+            time.sleep(3)
+    return None
+
+
+def ambil_tickers():
+    """Ambil ringkasan 24 jam semua pair futures USDT."""
+    hasil = bybit_get("/v5/market/tickers", {"category": "linear"})
+    if not hasil:
+        return []
+    daftar = []
+    for t in hasil.get("list", []):
+        simbol = t.get("symbol", "")
+        if not simbol.endswith("USDT") or simbol in KECUALIKAN:
+            continue
+        try:
+            daftar.append({
+                "simbol": simbol,
+                "harga": float(t["lastPrice"]),
+                "change24": float(t["price24hPcnt"]) * 100,
+                "turnover": float(t["turnover24h"]),
+                "high24": float(t["highPrice24h"]),
+                "low24": float(t["lowPrice24h"]),
+                "funding": float(t.get("fundingRate") or 0) * 100,
+            })
+        except (KeyError, TypeError, ValueError):
+            continue    # data tidak lengkap, lewati
+    return daftar
+
+
+def ambil_candle(simbol, interval, limit=200):
+    """
+    Ambil candle (urut dari lama ke baru).
+    interval: "60" = 1 jam, "15" = 15 menit.
+    """
+    hasil = bybit_get("/v5/market/kline", {
+        "category": "linear", "symbol": simbol,
+        "interval": interval, "limit": limit,
+    })
+    if not hasil:
+        return None
+    candle = []
+    for k in reversed(hasil.get("list", [])):   # Bybit mengirim terbaru dulu
+        try:
+            candle.append({
+                "open": float(k[1]), "high": float(k[2]),
+                "low": float(k[3]), "close": float(k[4]),
+                "volume": float(k[5]),
+            })
+        except (IndexError, TypeError, ValueError):
+            continue
+    return candle if len(candle) >= 60 else None
+
+
+# ============================================================
+# 2. INDIKATOR (dihitung manual, tanpa pandas/ta)
+# ============================================================
+def ema(nilai, periode):
+    """Exponential Moving Average. Mengembalikan list sepanjang input."""
+    k = 2 / (periode + 1)
+    hasil = [nilai[0]]
+    for v in nilai[1:]:
+        hasil.append(v * k + hasil[-1] * (1 - k))
+    return hasil
+
+
+def rsi(nilai, periode=14):
+    """RSI metode Wilder. Mengembalikan nilai RSI terakhir."""
+    if len(nilai) <= periode:
+        return 50.0
+    naik = turun = 0.0
+    for i in range(1, periode + 1):
+        selisih = nilai[i] - nilai[i - 1]
+        naik += max(selisih, 0)
+        turun += max(-selisih, 0)
+    rata_naik, rata_turun = naik / periode, turun / periode
+    for i in range(periode + 1, len(nilai)):
+        selisih = nilai[i] - nilai[i - 1]
+        rata_naik = (rata_naik * (periode - 1) + max(selisih, 0)) / periode
+        rata_turun = (rata_turun * (periode - 1) + max(-selisih, 0)) / periode
+    if rata_turun == 0:
+        return 100.0
+    return 100 - 100 / (1 + rata_naik / rata_turun)
+
+
+def atr(candle, periode=14):
+    """Average True Range: rata-rata jarak gerak per candle."""
+    tr = []
+    for i in range(1, len(candle)):
+        c, prev_close = candle[i], candle[i - 1]["close"]
+        tr.append(max(c["high"] - c["low"],
+                      abs(c["high"] - prev_close),
+                      abs(c["low"] - prev_close)))
+    nilai = sum(tr[:periode]) / periode
+    for t in tr[periode:]:
+        nilai = (nilai * (periode - 1) + t) / periode
+    return nilai
+
+
+def ringkas_indikator(c1h, c15):
+    """Hitung semua indikator yang dipakai checklist."""
+    close1h = [c["close"] for c in c1h]
+    close15 = [c["close"] for c in c15]
+    vol15 = [c["volume"] for c in c15]
+
+    # Volume: rata-rata 3 candle 15m terakhir vs 20 candle sebelumnya
+    vol_baru = sum(vol15[-3:]) / 3
+    vol_lama = sum(vol15[-23:-3]) / 20 if len(vol15) >= 23 else vol_baru
+
+    harga = close15[-1]
+    atr1h = atr(c1h)
+    return {
+        "harga": harga,
+        "ema21_1h": ema(close1h, 21)[-1],
+        "ema50_1h": ema(close1h, 50)[-1],
+        "ema9_15": ema(close15, 9)[-1],
+        "ema21_15": ema(close15, 21)[-1],
+        "rsi15": rsi(close15),
+        "rsi1h": rsi(close1h),
+        "atr1h": atr1h,
+        "atr_persen": atr1h / harga * 100 if harga else 0,
+        "rasio_vol": vol_baru / vol_lama if vol_lama else 1,
+        "high_20": max(c["high"] for c in c1h[-20:]),   # resisten terdekat 1h
+        "low_20": min(c["low"] for c in c1h[-20:]),     # support terdekat 1h
+    }
+
+
+# ============================================================
+# 3. CHECKLIST 5 POIN
+# ============================================================
+def nilai_checklist(ind, arah, btc_naik):
+    """
+    Nilai 0-5 untuk satu arah ("LONG" atau "SHORT"):
+      1. Konteks pasar : arah BTC (1h) searah   (pengganti makro/berita)
+      2. Tren          : susunan EMA 1h searah
+      3. Momentum      : EMA9/21 15m searah + RSI 15m belum jenuh
+      4. Volume        : volume 15m terbaru > 1.3x rata-rata
+      5. Posisi/level  : tidak kejar harga & masih ada ruang ke level 1h
+    """
+    h = ind["harga"]
+    skor, alasan = 0, []
+
+    if arah == "LONG":
+        if btc_naik:
+            skor += 1; alasan.append("BTC naik")
+        if h > ind["ema50_1h"] and ind["ema21_1h"] > ind["ema50_1h"]:
+            skor += 1; alasan.append("tren 1h naik")
+        if ind["ema9_15"] > ind["ema21_15"] and 50 <= ind["rsi15"] <= 68:
+            skor += 1; alasan.append(f"RSI15 {ind['rsi15']:.0f}")
+        ruang = ind["high_20"] - h          # jarak ke resisten
+        jarak_ema = h - ind["ema21_1h"]     # seberapa jauh dari EMA21
+    else:
+        if not btc_naik:
+            skor += 1; alasan.append("BTC turun")
+        if h < ind["ema50_1h"] and ind["ema21_1h"] < ind["ema50_1h"]:
+            skor += 1; alasan.append("tren 1h turun")
+        if ind["ema9_15"] < ind["ema21_15"] and 32 <= ind["rsi15"] <= 50:
+            skor += 1; alasan.append(f"RSI15 {ind['rsi15']:.0f}")
+        ruang = h - ind["low_20"]           # jarak ke support
+        jarak_ema = ind["ema21_1h"] - h
+
+    if ind["rasio_vol"] >= 1.3:
+        skor += 1; alasan.append(f"vol {ind['rasio_vol']:.1f}x")
+
+    # Tidak terlalu jauh dari EMA21 (bukan kejar harga) DAN
+    # masih ada ruang minimal 1 ATR ke level 1h terdekat
+    if jarak_ema <= 1.5 * ind["atr1h"] and ruang >= ind["atr1h"]:
+        skor += 1; alasan.append("ada ruang")
+
+    return skor, alasan
+
+
+# ============================================================
+# 4. FORMAT & KIRIM
+# ============================================================
+def format_harga(n):
+    """Format harga sesuai besarnya."""
+    if n >= 1000:
+        return f"{n:,.1f}"
+    if n >= 1:
+        return f"{n:.3f}"
+    if n >= 0.01:
+        return f"{n:.4f}"
+    return f"{n:.6f}"
+
+
+def format_uang(n):
+    for batas, akhiran in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if n >= batas:
+            return f"${n / batas:.1f}{akhiran}"
+    return f"${n:.0f}"
+
+
+def format_pesan(longs, shorts, btc_naik, jumlah_dicek):
+    """Susun pesan Telegram (HTML)."""
+    p = "🔎 <b>WATCHLIST SCREENER BYBIT</b>\n"
+    p += f"📅 {time.strftime('%Y-%m-%d %H:%M')}\n"
+    p += f"₿ BTC 1h: {'🟢 naik' if btc_naik else '🔴 turun'} | dicek {jumlah_dicek} koin\n\n"
+
+    def blok(judul, daftar):
+        s = f"<b>{judul}</b>\n"
+        if not daftar:
+            return s + "  (tidak ada kandidat kuat)\n\n"
+        for i, k in enumerate(daftar, 1):
+            s += (f"{i}. <b>{k['simbol']}</b> {format_harga(k['harga'])} "
+                  f"({k['change24']:+.1f}%) skor {k['skor']}/5\n")
+            s += (f"   ATR1h {k['atr_persen']:.1f}% | {format_uang(k['turnover'])} | "
+                  f"funding {k['funding']:+.3f}%\n")
+            s += f"   ✅ {', '.join(k['alasan'])}\n"
+        return s + "\n"
+
+    p += blok("🟢 KANDIDAT LONG", longs)
+    p += blok("🔴 KANDIDAT SHORT", shorts)
+    p += "📸 Buka chart 15m kandidat, kirim screenshot untuk dianalisa &amp; dibuatkan setup.\n"
+    p += "<i>Poin makro memakai arah BTC; cek sendiri jadwal berita besar (CPI/FOMC).</i>"
+    return p
+
+
+def kirim_telegram(pesan):
+    """Kirim pesan ke Telegram Bot API."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("[INFO] Token/Chat ID Telegram belum diatur, pesan hanya tampil di terminal.")
+        return False
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    body = json.dumps({"chat_id": TELEGRAM_CHAT_ID, "text": pesan,
+                       "parse_mode": "HTML"}).encode("utf-8")
+    req = urllib.request.Request(url, data=body,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            hasil = json.loads(r.read().decode("utf-8"))
+        if hasil.get("ok"):
+            print("[OK] Watchlist terkirim ke Telegram!")
+            return True
+        print(f"[ERROR] Telegram: {hasil}")
+    except urllib.error.HTTPError as e:
+        print(f"[ERROR] Telegram HTTP {e.code}: {e.read().decode('utf-8', 'ignore')}")
+    except Exception as e:
+        print(f"[ERROR] Gagal kirim Telegram: {e}")
+    return False
+
+
+# ============================================================
+# 5. PROGRAM UTAMA
+# ============================================================
+def main():
+    print("\n=== BOT SCREENER BYBIT ===\n")
+
+    # Langkah 1: daftar koin likuid
+    tickers = ambil_tickers()
+    if not tickers:
+        print("[GAGAL] Tidak bisa ambil data Bybit. Cek koneksi / coba lagi.")
+        sys.exit(1)
+    likuid = [t for t in tickers if t["turnover"] >= MIN_TURNOVER_24H]
+    likuid.sort(key=lambda t: t["turnover"], reverse=True)
+    likuid = likuid[:MAX_KOIN_DICEK]
+    print(f"[INFO] {len(tickers)} pair ditemukan, {len(likuid)} koin likuid akan dicek.\n")
+
+    # Langkah 2: arah BTC sebagai konteks pasar
+    btc_1h = ambil_candle("BTCUSDT", "60")
+    if btc_1h:
+        close_btc = [c["close"] for c in btc_1h]
+        btc_naik = close_btc[-1] > ema(close_btc, 50)[-1]
+    else:
+        print("[PERINGATAN] Data BTC gagal, konteks pasar dianggap netral (turun).")
+        btc_naik = False
+
+    # Langkah 3: nilai setiap koin
+    longs, shorts = [], []
+    for i, t in enumerate(likuid, 1):
+        simbol = t["simbol"]
+        try:
+            c1h = ambil_candle(simbol, "60")
+            time.sleep(JEDA_REQUEST)
+            c15 = ambil_candle(simbol, "15")
+            time.sleep(JEDA_REQUEST)
+            if not c1h or not c15:
+                print(f"  [{i:>2}] {simbol:<14} data candle kurang, dilewati")
+                continue
+
+            ind = ringkas_indikator(c1h, c15)
+            if ind["atr_persen"] < MIN_ATR_PERSEN:
+                print(f"  [{i:>2}] {simbol:<14} gerak terlalu kecil (ATR {ind['atr_persen']:.2f}%)")
+                continue
+
+            skor_l, alasan_l = nilai_checklist(ind, "LONG", btc_naik)
+            skor_s, alasan_s = nilai_checklist(ind, "SHORT", btc_naik)
+            data = {**t, "harga": ind["harga"], "atr_persen": ind["atr_persen"],
+                    "rasio_vol": ind["rasio_vol"]}
+            if skor_l >= MIN_SKOR:
+                longs.append({**data, "skor": skor_l, "alasan": alasan_l})
+            if skor_s >= MIN_SKOR:
+                shorts.append({**data, "skor": skor_s, "alasan": alasan_s})
+            print(f"  [{i:>2}] {simbol:<14} LONG {skor_l}/5  SHORT {skor_s}/5")
+        except Exception as e:
+            print(f"  [{i:>2}] {simbol:<14} error: {e}")
+
+    # Langkah 4: urutkan (skor, lalu volume terbaru) & ambil teratas
+    urut = lambda k: (k["skor"], k["rasio_vol"])
+    longs = sorted(longs, key=urut, reverse=True)[:JUMLAH_KANDIDAT]
+    shorts = sorted(shorts, key=urut, reverse=True)[:JUMLAH_KANDIDAT]
+
+    pesan = format_pesan(longs, shorts, btc_naik, len(likuid))
+    print("\n" + "=" * 50)
+    # Tampilkan versi terminal tanpa tag HTML
+    print(pesan.replace("<b>", "").replace("</b>", "").replace("<i>", "")
+               .replace("</i>", "").replace("&amp;", "&"))
+    print("=" * 50 + "\n")
+    kirim_telegram(pesan)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n[INFO] Dihentikan oleh pengguna.")
+        sys.exit(0)
