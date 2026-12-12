@@ -86,6 +86,18 @@ JAM_LAPORAN_AKTIF = 7
 # File untuk mengingat hasil jalan sebelumnya (tanda BARU/ULANG, hitungan gagal)
 FILE_STATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "screener_state.json")
 
+# Token saham (NVDA, META, TSLA, dll.) tidak cocok dengan checklist crypto
+# (poin "arah BTC" tidak berlaku untuk saham). False = disembunyikan.
+TAMPILKAN_SAHAM = False
+TAMPILKAN_KOMODITAS = True      # emas/perak (XAU, XAG). Ubah ke False untuk menyembunyikan
+
+# Daftar cadangan token saham, dipakai kalau daftar resmi dari Bybit gagal diambil
+CADANGAN_SAHAM = {
+    "NVDAUSDT", "METAUSDT", "TSLAUSDT", "AAPLUSDT", "AMZNUSDT", "GOOGLUSDT",
+    "MSFTUSDT", "COINUSDT", "MSTRUSDT", "HOODUSDT", "SNDKUSDT", "SPCXUSDT",
+    "NVDLUSDT", "AMDUSDT", "NFLXUSDT", "PLTRUSDT", "CRCLUSDT",
+}
+
 # Koin yang tidak perlu dipantau (stablecoin, dll.)
 KECUALIKAN = {"USDCUSDT", "USDEUSDT", "FDUSDUSDT", "DAIUSDT", "TUSDUSDT"}
 
@@ -155,6 +167,19 @@ def ambil_tickers():
         except (KeyError, TypeError, ValueError):
             continue    # data tidak lengkap, lewati
     return daftar
+
+
+def ambil_simbol_tipe(tipe):
+    """
+    Ambil daftar simbol futures dengan jenis tertentu dari Bybit,
+    misalnya tipe "stock" (token saham) atau "commodities" (emas, perak).
+    Mengembalikan set simbol, atau None kalau gagal.
+    """
+    hasil = bybit_get("/v5/market/instruments-info",
+                      {"category": "linear", "symbolType": tipe, "limit": 1000})
+    if hasil is None:
+        return None
+    return {i.get("symbol", "") for i in hasil.get("list", []) if i.get("symbol")}
 
 
 def ambil_candle(simbol, interval, limit=200):
@@ -465,6 +490,21 @@ def jalankan_sekali(state):
                       "VPN (1.1.1.1 WARP) menyala kalau memakai data seluler.")
         print(f"[GAGAL] {alasan}")
         return False, alasan, False
+
+    # Sembunyikan token saham / komoditas sesuai pengaturan
+    disembunyikan = set()
+    if not TAMPILKAN_SAHAM:
+        saham = ambil_simbol_tipe("stock")
+        if saham is None:
+            print("[PERINGATAN] Daftar token saham gagal diambil, pakai daftar cadangan.")
+            saham = set()
+        disembunyikan |= saham | CADANGAN_SAHAM
+    if not TAMPILKAN_KOMODITAS:
+        disembunyikan |= ambil_simbol_tipe("commodities") or set()
+    if disembunyikan:
+        sebelum = len(tickers)
+        tickers = [t for t in tickers if t["simbol"] not in disembunyikan]
+        print(f"[INFO] {sebelum - len(tickers)} token saham/komoditas disembunyikan.")
 
     likuid = [t for t in tickers if t["turnover"] >= MIN_TURNOVER_24H]
     likuid.sort(key=lambda t: t["turnover"], reverse=True)
