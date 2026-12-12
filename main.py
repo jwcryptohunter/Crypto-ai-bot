@@ -79,12 +79,17 @@ JEDA_RETRY = 5
 JUMLAH_TAMPIL = 10
 
 # Aturan skor
-POIN_VOLUME = 40
-POIN_STABIL = 30
-POIN_MARKET_CAP = 30
-BATAS_TOP_VOLUME = 0.20
-BATAS_TOP_MCAP = 0.30
+# SKOR BERTINGKAT (0-100). Bobot sama seperti sebelumnya, tapi poin
+# diberikan bertahap sesuai peringkat, bukan "dapat penuh atau nol".
+POIN_VOLUME = 40          # volume 24j: makin besar dibanding token lain, makin tinggi
+POIN_STABIL = 30          # perubahan harga 24j: makin wajar/stabil, makin tinggi
+POIN_MARKET_CAP = 30      # market cap: makin besar dibanding token lain, makin tinggi
+
+# Zona stabil: poin penuh di antara STABIL_IDEAL_MIN..STABIL_IDEAL_MAX,
+# lalu turun bertahap sampai 0 di STABIL_MIN / STABIL_MAX
 STABIL_MIN = -10.0
+STABIL_IDEAL_MIN = -3.0
+STABIL_IDEAL_MAX = 5.0
 STABIL_MAX = 20.0
 
 # ------------------------------------------------------------------
@@ -170,15 +175,6 @@ def angka(nilai, default=0.0):
         return default
 
 
-def ambang_top(daftar_nilai, persen):
-    """Cari nilai ambang untuk 'top X%'."""
-    if not daftar_nilai:
-        return float("inf")
-    urut = sorted(daftar_nilai, reverse=True)
-    jumlah_top = max(1, int(len(urut) * persen))
-    return urut[jumlah_top - 1]
-
-
 def format_uang(n):
     """Format angka besar jadi singkat: 1.23T, 4.56B, 7.89M."""
     for batas, akhiran in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
@@ -199,12 +195,35 @@ def format_harga(n):
 # ------------------------------------------------------------------
 # 3. ANALISIS & HITUNG SKOR
 # ------------------------------------------------------------------
+def persentil(nilai, daftar_urut):
+    """
+    Posisi nilai di antara semua token, 0.0 (terkecil) sampai 1.0 (terbesar).
+    daftar_urut harus sudah diurutkan dari kecil ke besar.
+    """
+    n = len(daftar_urut)
+    if n <= 1 or nilai <= 0:
+        return 0.0
+    lebih_kecil = sum(1 for x in daftar_urut if x < nilai)
+    return lebih_kecil / (n - 1)
+
+
+def poin_stabil(perubahan):
+    """Poin stabilitas harga 24j (0 sampai POIN_STABIL)."""
+    if perubahan is None:
+        return 0.0
+    if STABIL_IDEAL_MIN <= perubahan <= STABIL_IDEAL_MAX:
+        return float(POIN_STABIL)
+    if STABIL_MIN < perubahan < STABIL_IDEAL_MIN:      # turun, tapi belum terlalu dalam
+        return POIN_STABIL * (perubahan - STABIL_MIN) / (STABIL_IDEAL_MIN - STABIL_MIN)
+    if STABIL_IDEAL_MAX < perubahan < STABIL_MAX:      # naik, tapi belum berlebihan
+        return POIN_STABIL * (STABIL_MAX - perubahan) / (STABIL_MAX - STABIL_IDEAL_MAX)
+    return 0.0
+
+
 def analisis(data):
-    """Beri skor 0-100 ke setiap token."""
-    semua_volume = [angka(t.get("total_volume")) for t in data]
-    semua_mcap = [angka(t.get("market_cap")) for t in data]
-    ambang_volume = ambang_top(semua_volume, BATAS_TOP_VOLUME)
-    ambang_mcap = ambang_top(semua_mcap, BATAS_TOP_MCAP)
+    """Beri skor bertingkat 0-100 ke setiap token."""
+    urut_volume = sorted(angka(t.get("total_volume")) for t in data)
+    urut_mcap = sorted(angka(t.get("market_cap")) for t in data)
 
     hasil = []
     for t in data:
@@ -213,20 +232,10 @@ def analisis(data):
         perubahan = t.get("price_change_percentage_24h")
         perubahan = angka(perubahan, default=None) if perubahan is not None else None
 
-        skor = 0
-        alasan = []
-
-        if volume > 0 and volume >= ambang_volume:
-            skor += POIN_VOLUME
-            alasan.append("Vol")
-
-        if perubahan is not None and STABIL_MIN <= perubahan <= STABIL_MAX:
-            skor += POIN_STABIL
-            alasan.append("Stabil")
-
-        if mcap > 0 and mcap >= ambang_mcap:
-            skor += POIN_MARKET_CAP
-            alasan.append("MCap")
+        p_vol = POIN_VOLUME * persentil(volume, urut_volume)
+        p_stb = poin_stabil(perubahan)
+        p_mcp = POIN_MARKET_CAP * persentil(mcap, urut_mcap)
+        skor = round(p_vol + p_stb + p_mcp)
 
         hasil.append({
             "rank": t.get("market_cap_rank") or "-",
@@ -237,11 +246,12 @@ def analisis(data):
             "volume": volume,
             "mcap": mcap,
             "skor": skor,
-            "alasan": "+".join(alasan) if alasan else "-",
+            # rincian poin: V = volume, S = stabil, M = market cap
+            "alasan": f"V{p_vol:.0f} S{p_stb:.0f} M{p_mcp:.0f}",
         })
 
     hasil.sort(key=lambda x: (x["skor"], x["volume"]), reverse=True)
-    return hasil, ambang_volume, ambang_mcap
+    return hasil
 
 
 def layak_trading(h):
@@ -264,7 +274,7 @@ def layak_trading(h):
 # ------------------------------------------------------------------
 # 4. TAMPILKAN TABEL DI TERMINAL
 # ------------------------------------------------------------------
-def tampilkan_tabel(hasil, ambang_volume, ambang_mcap, total_token):
+def tampilkan_tabel(hasil, total_token):
     """Cetak tabel rapi untuk 10 token dengan skor tertinggi."""
     kolom = [
         ("No", 3, "r"), ("Rank", 4, "r"), ("Token", 18, "l"), ("Simbol", 7, "l"),
@@ -288,10 +298,9 @@ def tampilkan_tabel(hasil, ambang_volume, ambang_mcap, total_token):
     print(f"TOP {JUMLAH_TAMPIL} TOKEN BERDASARKAN SKOR KREDIBILITAS".center(lebar_total))
     print(f"Waktu: {jam_wib('%Y-%m-%d %H:%M:%S')}".center(lebar_total))
     print("=" * lebar_total)
-    print(f"Token dianalisis     : {total_token}")
-    print(f"Ambang volume top 20%: {format_uang(ambang_volume)}")
-    print(f"Ambang mcap top 30%  : {format_uang(ambang_mcap)}")
-    print(f"Rentang stabil 24j   : {STABIL_MIN:+.0f}% s/d {STABIL_MAX:+.0f}%")
+    print(f"Token dianalisis : {total_token}")
+    print(f"Zona stabil 24j  : penuh di {STABIL_IDEAL_MIN:+.0f}%..{STABIL_IDEAL_MAX:+.0f}%, "
+          f"nol di luar {STABIL_MIN:+.0f}%..{STABIL_MAX:+.0f}%")
     print()
 
     print(garis)
@@ -306,14 +315,14 @@ def tampilkan_tabel(hasil, ambang_volume, ambang_mcap, total_token):
         ]))
     print(garis)
 
-    print("\nDistribusi skor (semua token):")
-    for s in (100, 70, 60, 40, 30, 0):
-        n = sum(1 for h in hasil if h["skor"] == s)
+    print("\nDistribusi skor:")
+    for bawah, atas in ((90, 100), (80, 89), (70, 79), (60, 69), (50, 59), (0, 49)):
+        n = sum(1 for h in hasil if bawah <= h["skor"] <= atas)
         if n:
-            print(f"  Skor {s:>3}: {n:>3} token  {'#' * n}")
+            print(f"  Skor {bawah:>2}-{atas:<3}: {n:>3} token  {'#' * n}")
 
-    print("\nKeterangan: Vol = volume top 20% (+40), Stabil = -10%..+20% (+30), "
-          "MCap = market cap top 30% (+30)")
+    print(f"\nKeterangan: V = volume (maks {POIN_VOLUME}), S = stabil harga 24j "
+          f"(maks {POIN_STABIL}), M = market cap (maks {POIN_MARKET_CAP})")
     print("Catatan: skor ini hanya alat bantu screening, bukan saran investasi.\n")
 
 
@@ -468,9 +477,9 @@ def kirim_telegram(pesan):
 
 def buat_pesan_telegram(hasil, total_token, jumlah_disembunyikan=0):
     """Buat pesan Telegram berisi ringkasan + Top 10 token."""
-    skor_100 = sum(1 for h in hasil if h["skor"] == 100)
-    skor_70 = sum(1 for h in hasil if h["skor"] >= 70)
+    skor_80 = sum(1 for h in hasil if h["skor"] >= 80)
     skor_60 = sum(1 for h in hasil if h["skor"] >= 60)
+    skor_40 = sum(1 for h in hasil if h["skor"] >= 40)
 
     baris_top = []
     for i, h in enumerate(hasil[:JUMLAH_TAMPIL], start=1):
@@ -484,7 +493,7 @@ def buat_pesan_telegram(hasil, total_token, jumlah_disembunyikan=0):
             change = f"{'🟢' if perubahan > 0 else '🔴' if perubahan < 0 else '⚪'} {perubahan:+.1f}%"
         baris_top.append(
             f"{i}. <b>{simbol}</b> {harga} | {change}\n"
-            f"    Vol {volume} | Skor {h.get('skor', 0)}"
+            f"    Vol {volume} | Skor {h.get('skor', 0)} ({h.get('alasan', '')})"
         )
     top_text = "\n".join(baris_top) if baris_top else "(tidak ada data)"
 
@@ -498,10 +507,11 @@ def buat_pesan_telegram(hasil, total_token, jumlah_disembunyikan=0):
         "📊 <b>Ringkasan:</b>\n"
         f"• Token dianalisis: {total_token}\n"
         f"{catatan_filter}"
-        f"• Skor 100: {skor_100} | 70+: {skor_70} | 60+: {skor_60}\n\n"
+        f"• Skor 80+: {skor_80} | 60+: {skor_60} | 40+: {skor_40}\n\n"
         f"🏆 <b>Top {JUMLAH_TAMPIL} Token:</b>\n"
         f"{top_text}\n\n"
-        "ℹ️ Skor: Vol top 20% (+40), harga 24j -10%..+20% (+30), MCap top 30% (+30)\n"
+        f"ℹ️ Skor bertingkat: V = volume (maks {POIN_VOLUME}), "
+        f"S = stabil 24j (maks {POIN_STABIL}), M = market cap (maks {POIN_MARKET_CAP})\n"
         "⚠️ <i>Bukan saran investasi!</i>"
     )
     return pesan
@@ -521,7 +531,7 @@ def main():
         sys.exit(1)
 
     try:
-        hasil, ambang_volume, ambang_mcap = analisis(data)
+        hasil = analisis(data)
 
         # Sembunyikan stablecoin & wrapped dari tampilan (skor tetap dihitung)
         if SEMBUNYIKAN_STABLE_WRAPPED:
@@ -532,7 +542,7 @@ def main():
         if disembunyikan:
             print(f"[INFO] {disembunyikan} stablecoin/wrapped disembunyikan dari daftar.\n")
 
-        tampilkan_tabel(tampil, ambang_volume, ambang_mcap, len(data))
+        tampilkan_tabel(tampil, len(data))
         tampilkan_top10(data, tampil)
 
         print("\n[INFO] Mengirim notifikasi ke Telegram...")
