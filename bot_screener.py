@@ -66,6 +66,10 @@ JEDA_REQUEST = 0.15             # jeda antar request (detik)
 # False = diam saja (supaya tidak spam tiap jam saat jalan otomatis)
 KIRIM_JIKA_KOSONG = False
 
+# Batas peringatan (koin TETAP ditampilkan, hanya diberi tanda ⚠️)
+BATAS_PUMP_24J = 25.0       # naik/turun lebih dari 25% dalam 24 jam
+BATAS_FUNDING = 0.1         # funding rate di atas +0.1% atau di bawah -0.1%
+
 # Koin yang tidak perlu dipantau (stablecoin, dll.)
 KECUALIKAN = {"USDCUSDT", "USDEUSDT", "FDUSDUSDT", "DAIUSDT", "TUSDUSDT"}
 
@@ -307,6 +311,21 @@ def format_funding(n):
     return f"{n:+.4f}%"
 
 
+def peringatan(k, arah):
+    """Daftar peringatan risiko untuk satu kandidat (bisa kosong)."""
+    hasil = []
+    ch, fr = k["change24"], k["funding"]
+    if arah == "LONG" and ch >= BATAS_PUMP_24J:
+        hasil.append(f"Sudah naik {ch:+.0f}% (24j), rawan koreksi tajam")
+    if arah == "SHORT" and ch <= -BATAS_PUMP_24J:
+        hasil.append(f"Sudah turun {ch:+.0f}% (24j), rawan pantulan tajam")
+    if fr >= BATAS_FUNDING:
+        hasil.append(f"Funding tinggi {fr:+.3f}%: long ramai, rawan long squeeze")
+    elif fr <= -BATAS_FUNDING:
+        hasil.append(f"Funding ekstrem {fr:+.3f}%: short ramai, rawan short squeeze")
+    return hasil
+
+
 def format_pesan(longs, shorts, btc_naik, jumlah_dicek):
     """Susun pesan Telegram (HTML)."""
     p = "🔎 <b>WATCHLIST SCREENER BYBIT</b>\n"
@@ -323,6 +342,8 @@ def format_pesan(longs, shorts, btc_naik, jumlah_dicek):
             s += (f"   ATR1h {k['atr_persen']:.1f}% | {format_uang(k['turnover'])} | "
                   f"funding {format_funding(k['funding'])}\n")
             s += f"   ✅ {', '.join(k['alasan'])}\n"
+            for w in k.get("peringatan", []):
+                s += f"   ⚠️ {w}\n"
         return s + "\n"
 
     p += blok("🟢 KANDIDAT LONG", longs)
@@ -421,7 +442,15 @@ def main():
             print(f"  [{i:>2}] {simbol:<14} error: {e}")
 
     # Langkah 4: urutkan (skor, lalu volume terbaru) & ambil teratas
-    urut = lambda k: (k["skor"], k["rasio_vol"])
+    # Tambahkan peringatan risiko (pump/dump & funding ekstrem)
+    for k in longs:
+        k["peringatan"] = peringatan(k, "LONG")
+    for k in shorts:
+        k["peringatan"] = peringatan(k, "SHORT")
+
+    # Urutan: skor tertinggi dulu; jika skor sama, yang TANPA peringatan
+    # ditaruh di atas; lalu yang volumenya paling naik
+    urut = lambda k: (k["skor"], not k["peringatan"], k["rasio_vol"])
     longs = sorted(longs, key=urut, reverse=True)[:JUMLAH_KANDIDAT]
     shorts = sorted(shorts, key=urut, reverse=True)[:JUMLAH_KANDIDAT]
 
