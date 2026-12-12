@@ -14,7 +14,10 @@ Alur:
   5. Kirim daftar kandidat terbaik ke Telegram
 
 Hanya pakai library bawaan Python (tidak perlu pip install).
-Jalankan: python bot_screener.py
+
+Cara menjalankan:
+  python bot_screener.py          -> jalan SEKALI (untuk tes)
+  python bot_screener.py --loop   -> jalan OTOMATIS tiap jam (menit ke-1)
 """
 
 import json
@@ -69,6 +72,19 @@ KIRIM_JIKA_KOSONG = False
 # Batas peringatan (koin TETAP ditampilkan, hanya diberi tanda ⚠️)
 BATAS_PUMP_24J = 25.0       # naik/turun lebih dari 25% dalam 24 jam
 BATAS_FUNDING = 0.1         # funding rate di atas +0.1% atau di bawah -0.1%
+
+# Mode otomatis (--loop): jalan tiap jam pada menit ini (WIB).
+# Menit 1 = tepat setelah candle 1 jam tutup (12:01, 13:01, ...).
+MENIT_JALAN = 1
+
+# Peringatan bot bermasalah: kirim ke Telegram kalau gagal sekian kali berturut-turut
+BATAS_GAGAL_BERUNTUN = 2
+
+# Laporan "bot aktif" sekali sehari, pada jalan pertama mulai jam ini (WIB)
+JAM_LAPORAN_AKTIF = 7
+
+# File untuk mengingat hasil jalan sebelumnya (tanda BARU/ULANG, hitungan gagal)
+FILE_STATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "screener_state.json")
 
 # Koin yang tidak perlu dipantau (stablecoin, dll.)
 KECUALIKAN = {"USDCUSDT", "USDEUSDT", "FDUSDUSDT", "DAIUSDT", "TUSDUSDT"}
@@ -148,12 +164,16 @@ def ambil_candle(simbol, interval, limit=200):
     """
     hasil = bybit_get("/v5/market/kline", {
         "category": "linear", "symbol": simbol,
-        "interval": interval, "limit": limit,
+        "interval": interval, "limit": limit + 1,   # +1 karena candle berjalan dibuang
     })
     if not hasil:
         return None
+    # Bybit mengirim candle TERBARU dulu, dan candle pertama adalah candle
+    # yang MASIH BERJALAN (belum tutup). Candle itu dibuang supaya indikator
+    # hanya dihitung dari candle yang sudah final dan sinyal tidak berubah-ubah.
+    baris = hasil.get("list", [])[1:]
     candle = []
-    for k in reversed(hasil.get("list", [])):   # Bybit mengirim terbaru dulu
+    for k in reversed(baris):                   # ubah jadi urut lama -> baru
         try:
             candle.append({
                 "open": float(k[1]), "high": float(k[2]),
@@ -211,7 +231,7 @@ def atr(candle, periode=14):
 
 
 def ringkas_indikator(c1h, c15):
-    """Hitung semua indikator yang dipakai checklist."""
+    """Hitung semua indikator yang dipakai checklist (dari candle yang sudah tutup)."""
     close1h = [c["close"] for c in c1h]
     close15 = [c["close"] for c in c15]
     vol15 = [c["volume"] for c in c15]
@@ -337,7 +357,9 @@ def format_pesan(longs, shorts, btc_naik, jumlah_dicek):
         if not daftar:
             return s + "  (tidak ada kandidat kuat)\n\n"
         for i, k in enumerate(daftar, 1):
-            s += (f"{i}. <b>{k['simbol']}</b> {format_harga(k['harga'])} "
+            ulang = k.get("ulang", 1)
+            label = "🆕" if ulang <= 1 else f"🔁{ulang}x"
+            s += (f"{i}. {label} <b>{k['simbol']}</b> {format_harga(k['harga'])} "
                   f"({k['change24']:+.1f}%) skor {k['skor']}/5\n")
             s += (f"   ATR1h {k['atr_persen']:.1f}% | {format_uang(k['turnover'])} | "
                   f"funding {format_funding(k['funding'])}\n")
@@ -348,6 +370,7 @@ def format_pesan(longs, shorts, btc_naik, jumlah_dicek):
 
     p += blok("🟢 KANDIDAT LONG", longs)
     p += blok("🔴 KANDIDAT SHORT", shorts)
+    p += "🆕 = baru masuk daftar | 🔁3x = muncul 3 kali berturut-turut\n"
     p += "📸 Buka chart 15m kandidat, kirim screenshot untuk dianalisa &amp; dibuatkan setup.\n"
     p += "<i>Poin makro memakai arah BTC; cek sendiri jadwal berita besar (CPI/FOMC).</i>"
     return p
@@ -367,7 +390,7 @@ def kirim_telegram(pesan):
         with urllib.request.urlopen(req, timeout=10) as r:
             hasil = json.loads(r.read().decode("utf-8"))
         if hasil.get("ok"):
-            print("[OK] Watchlist terkirim ke Telegram!")
+            print("[OK] Pesan terkirim ke Telegram!")
             return True
         print(f"[ERROR] Telegram: {hasil}")
     except urllib.error.HTTPError as e:
@@ -378,31 +401,77 @@ def kirim_telegram(pesan):
 
 
 # ============================================================
-# 5. PROGRAM UTAMA
+# 5. INGATAN ANTAR-JALAN (STATE)
 # ============================================================
-def main():
-    print("\n=== BOT SCREENER BYBIT ===\n")
+def baca_state():
+    """Baca file state; kalau belum ada atau rusak, mulai dari kosong."""
+    dasar = {
+        "kandidat": {"LONG": {}, "SHORT": {}},   # simbol -> berapa kali berturut-turut
+        "gagal_beruntun": 0,
+        "sudah_lapor_gagal": False,
+        "laporan_aktif_terakhir": "",
+        "statistik": {"jalan": 0, "gagal": 0, "terkirim": 0},
+    }
+    try:
+        with open(FILE_STATE, encoding="utf-8") as f:
+            data = json.load(f)
+        for kunci, nilai in dasar.items():
+            data.setdefault(kunci, nilai)
+        return data
+    except Exception:
+        return dasar
+
+
+def simpan_state(state):
+    try:
+        with open(FILE_STATE, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=1)
+    except Exception as e:
+        print(f"[PERINGATAN] Gagal menyimpan state: {e}")
+
+
+def tandai_ulang(daftar, arah, state):
+    """
+    Beri setiap kandidat angka 'ulang' (berapa kali berturut-turut muncul).
+    Koin yang tidak muncul di jalan ini dihapus dari ingatan (hitungan reset).
+    """
+    lama = state["kandidat"].get(arah, {})
+    baru = {}
+    for k in daftar:
+        k["ulang"] = lama.get(k["simbol"], 0) + 1
+        baru[k["simbol"]] = k["ulang"]
+    state["kandidat"][arah] = baru
+
+
+# ============================================================
+# 6. SATU KALI SCREENING
+# ============================================================
+def jalankan_sekali(state):
+    """
+    Jalankan screening satu kali.
+    Mengembalikan (berhasil, alasan_gagal, pesan_terkirim).
+    """
+    global _domain_aktif, _diblokir
+    _domain_aktif, _diblokir = None, False
+    print(f"\n=== BOT SCREENER BYBIT | {jam_wib()} ===\n")
 
     # Langkah 1: daftar koin likuid
     tickers = ambil_tickers()
     if not tickers:
         if _diblokir:
-            # Bybit memblokir IP server di AS dan sebagian IP cloud.
-            # Kirim peringatan ke Telegram supaya langsung ketahuan.
-            print("[GAGAL] Bybit memblokir IP server ini (HTTP 403).")
-            kirim_telegram("⚠️ <b>Screener gagal</b>\n"
-                           f"📅 {jam_wib()}\n"
-                           "Bybit memblokir IP server yang menjalankan bot (HTTP 403). "
-                           "Jalankan bot dari server/HP di Asia.")
+            alasan = "Bybit menolak koneksi (HTTP 403). Server/IP ini diblokir Bybit."
         else:
-            print("[GAGAL] Tidak bisa ambil data Bybit. Cek koneksi / coba lagi.")
-        sys.exit(1)
+            alasan = ("Tidak bisa terhubung ke Bybit. Cek internet, dan pastikan "
+                      "VPN (1.1.1.1 WARP) menyala kalau memakai data seluler.")
+        print(f"[GAGAL] {alasan}")
+        return False, alasan, False
+
     likuid = [t for t in tickers if t["turnover"] >= MIN_TURNOVER_24H]
     likuid.sort(key=lambda t: t["turnover"], reverse=True)
     likuid = likuid[:MAX_KOIN_DICEK]
     print(f"[INFO] {len(tickers)} pair ditemukan, {len(likuid)} koin likuid akan dicek.\n")
 
-    # Langkah 2: arah BTC sebagai konteks pasar
+    # Langkah 2: arah BTC sebagai konteks pasar (candle 1h yang sudah tutup)
     btc_1h = ambil_candle("BTCUSDT", "60")
     if btc_1h:
         close_btc = [c["close"] for c in btc_1h]
@@ -413,6 +482,7 @@ def main():
 
     # Langkah 3: nilai setiap koin
     longs, shorts = [], []
+    gagal_candle = 0
     for i, t in enumerate(likuid, 1):
         simbol = t["simbol"]
         try:
@@ -421,6 +491,7 @@ def main():
             c15 = ambil_candle(simbol, "15")
             time.sleep(JEDA_REQUEST)
             if not c1h or not c15:
+                gagal_candle += 1
                 print(f"  [{i:>2}] {simbol:<14} data candle kurang, dilewati")
                 continue
 
@@ -431,7 +502,9 @@ def main():
 
             skor_l, alasan_l = nilai_checklist(ind, "LONG", btc_naik)
             skor_s, alasan_s = nilai_checklist(ind, "SHORT", btc_naik)
-            data = {**t, "harga": ind["harga"], "atr_persen": ind["atr_persen"],
+            # "harga" tetap harga terkini dari ticker (untuk ditampilkan);
+            # indikator sudah dihitung dari candle tertutup
+            data = {**t, "atr_persen": ind["atr_persen"],
                     "rasio_vol": ind["rasio_vol"]}
             if skor_l >= MIN_SKOR:
                 longs.append({**data, "skor": skor_l, "alasan": alasan_l})
@@ -439,10 +512,16 @@ def main():
                 shorts.append({**data, "skor": skor_s, "alasan": alasan_s})
             print(f"  [{i:>2}] {simbol:<14} LONG {skor_l}/5  SHORT {skor_s}/5")
         except Exception as e:
+            gagal_candle += 1
             print(f"  [{i:>2}] {simbol:<14} error: {e}")
 
-    # Langkah 4: urutkan (skor, lalu volume terbaru) & ambil teratas
-    # Tambahkan peringatan risiko (pump/dump & funding ekstrem)
+    # Kalau sebagian besar koin gagal diambil, anggap jalan ini gagal
+    if likuid and gagal_candle > len(likuid) // 2:
+        alasan = f"Data candle gagal diambil untuk {gagal_candle} dari {len(likuid)} koin (koneksi tidak stabil)."
+        print(f"[GAGAL] {alasan}")
+        return False, alasan, False
+
+    # Langkah 4: peringatan risiko, urutkan, tandai BARU/ULANG
     for k in longs:
         k["peringatan"] = peringatan(k, "LONG")
     for k in shorts:
@@ -453,6 +532,8 @@ def main():
     urut = lambda k: (k["skor"], not k["peringatan"], k["rasio_vol"])
     longs = sorted(longs, key=urut, reverse=True)[:JUMLAH_KANDIDAT]
     shorts = sorted(shorts, key=urut, reverse=True)[:JUMLAH_KANDIDAT]
+    tandai_ulang(longs, "LONG", state)
+    tandai_ulang(shorts, "SHORT", state)
 
     pesan = format_pesan(longs, shorts, btc_naik, len(likuid))
     print("\n" + "=" * 50)
@@ -463,8 +544,87 @@ def main():
 
     if not longs and not shorts and not KIRIM_JIKA_KOSONG:
         print("[INFO] Tidak ada kandidat, pesan Telegram tidak dikirim.")
-        return
-    kirim_telegram(pesan)
+        return True, "", False
+    return True, "", kirim_telegram(pesan)
+
+
+# ============================================================
+# 7. PENGAWAS: PERINGATAN GAGAL & LAPORAN "BOT AKTIF"
+# ============================================================
+def proses(state):
+    """Satu siklus: screening + catat statistik + kirim peringatan bila perlu."""
+    try:
+        berhasil, alasan, terkirim = jalankan_sekali(state)
+    except Exception as e:                      # jaga-jaga, loop tidak boleh mati
+        berhasil, alasan, terkirim = False, f"Error tak terduga: {type(e).__name__}: {e}", False
+        print(f"[GAGAL] {alasan}")
+
+    stat = state["statistik"]
+    stat["jalan"] += 1
+    if terkirim:
+        stat["terkirim"] += 1
+
+    if berhasil:
+        # Kalau sebelumnya sempat dilaporkan gagal, kabarkan bot sudah pulih
+        if state["sudah_lapor_gagal"]:
+            kirim_telegram("✅ <b>Screener pulih</b>\n"
+                           f"📅 {jam_wib()}\n"
+                           f"Bot kembali normal setelah gagal {state['gagal_beruntun']} kali berturut-turut.")
+        state["gagal_beruntun"] = 0
+        state["sudah_lapor_gagal"] = False
+    else:
+        stat["gagal"] += 1
+        state["gagal_beruntun"] += 1
+        if state["gagal_beruntun"] >= BATAS_GAGAL_BERUNTUN and not state["sudah_lapor_gagal"]:
+            ok = kirim_telegram("⚠️ <b>Screener bermasalah</b>\n"
+                                f"📅 {jam_wib()}\n"
+                                f"Gagal {state['gagal_beruntun']} kali berturut-turut.\n"
+                                f"Penyebab: {alasan}\n"
+                                "Bot akan terus mencoba setiap jam.")
+            # Kalau internet benar-benar putus, peringatan belum terkirim;
+            # akan dicoba lagi di jalan berikutnya
+            state["sudah_lapor_gagal"] = ok
+
+    # Laporan "bot aktif" sekali sehari (pada jalan pertama mulai JAM_LAPORAN_AKTIF)
+    sekarang = datetime.now(WIB)
+    hari_ini = sekarang.strftime("%Y-%m-%d")
+    if sekarang.hour >= JAM_LAPORAN_AKTIF and state["laporan_aktif_terakhir"] != hari_ini:
+        ok = kirim_telegram("🤖 <b>Screener aktif</b>\n"
+                            f"📅 {jam_wib()}\n"
+                            f"Sejak laporan terakhir: jalan {stat['jalan']}x, "
+                            f"gagal {stat['gagal']}x, watchlist terkirim {stat['terkirim']}x.")
+        if ok:
+            state["laporan_aktif_terakhir"] = hari_ini
+            state["statistik"] = {"jalan": 0, "gagal": 0, "terkirim": 0}
+
+    simpan_state(state)
+    return berhasil
+
+
+def detik_ke_jadwal_berikutnya():
+    """Hitung berapa detik lagi sampai jam berikutnya pada menit MENIT_JALAN."""
+    sekarang = datetime.now(WIB)
+    target = sekarang.replace(minute=MENIT_JALAN, second=0, microsecond=0)
+    if target <= sekarang:
+        target += timedelta(hours=1)
+    return (target - sekarang).total_seconds(), target
+
+
+def main():
+    mode_loop = "--loop" in sys.argv
+    if not mode_loop:
+        # Jalan sekali (untuk tes)
+        berhasil = proses(baca_state())
+        sys.exit(0 if berhasil else 1)
+
+    print("[INFO] Mode otomatis: jalan sekarang, lalu tiap jam pada menit "
+          f"ke-{MENIT_JALAN} WIB. Tekan CTRL+C untuk berhenti.")
+    while True:
+        proses(baca_state())
+        tunggu, target = detik_ke_jadwal_berikutnya()
+        print(f"[INFO] Jalan berikutnya: {target.strftime('%H:%M')} WIB "
+              f"(menunggu {int(tunggu // 60)} menit)")
+        time.sleep(tunggu)
 
 
 if __name__ == "__main__":
