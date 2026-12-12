@@ -339,6 +339,17 @@ def format_volume(n):
     return f"${n:.0f}"
 
 
+def format_change(perubahan):
+    """
+    Teks perubahan 24j 1 desimal. Perubahan yang sangat kecil (di bawah ±0.05%)
+    dianggap 0, supaya tidak muncul "-0.0%" atau "+0.0%".
+    Mengembalikan (teks, arah) dengan arah: 1 naik, -1 turun, 0 datar.
+    """
+    if abs(perubahan) < 0.05:
+        return "0.0%", 0
+    return f"{perubahan:+.1f}%", (1 if perubahan > 0 else -1)
+
+
 def format_harga_ringkas(n):
     """Format harga rapi."""
     if n is None or n <= 0:
@@ -415,8 +426,8 @@ def tampilkan_top10(data, hasil):
             if perubahan is None:
                 teks_change, warna_change = "N/A", KUNING
             else:
-                teks_change = f"{perubahan:+.1f}%"
-                warna_change = HIJAU if perubahan > 0 else MERAH if perubahan < 0 else ""
+                teks_change, arah = format_change(perubahan)
+                warna_change = HIJAU if arah > 0 else MERAH if arah < 0 else ""
 
             print(baris(
                 [no, simbol, format_harga_ringkas(harga), format_volume(volume),
@@ -490,7 +501,8 @@ def buat_pesan_telegram(hasil, total_token, jumlah_disembunyikan=0):
         if perubahan is None:
             change = "⚪ N/A"
         else:
-            change = f"{'🟢' if perubahan > 0 else '🔴' if perubahan < 0 else '⚪'} {perubahan:+.1f}%"
+            teks, arah = format_change(perubahan)
+            change = f"{'🟢' if arah > 0 else '🔴' if arah < 0 else '⚪'} {teks}"
         baris_top.append(
             f"{i}. <b>{simbol}</b> {harga} | {change}\n"
             f"    Vol {volume} | Skor {h.get('skor', 0)} ({h.get('alasan', '')})"
