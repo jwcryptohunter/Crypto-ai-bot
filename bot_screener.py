@@ -61,7 +61,7 @@ BYBIT_DOMAINS = ["https://api.bybit.com", "https://api.bytick.com"]
 
 MIN_TURNOVER_24H = 20_000_000   # minimal nilai transaksi 24 jam (USD)
 MAX_KOIN_DICEK = 40             # cek 40 koin teramai saja (hemat waktu)
-MIN_ATR_PERSEN = 1.0            # minimal gerak rata-rata per candle 1h (%)
+MIN_ATR_PERSEN = 0.5            # minimal gerak rata-rata per candle 1h (%)
                                 # (backtest: koin ATR < 1% tergerus biaya, rata-rata -0.15R)
 VOL_KUAT = 2.5                  # volume 15m >= 2.5x rata-rata diberi tanda 🔥 (info saja)
 MIN_SKOR = 4                    # hanya tampilkan kandidat skor >= 4 dari 5
