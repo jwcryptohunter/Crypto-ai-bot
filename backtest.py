@@ -32,6 +32,8 @@ Contoh:
   python backtest.py --hari 60 --koin 20
   python backtest.py --simbol BTCUSDT,ETHUSDT,SOLUSDT
   python backtest.py --min-skor 5        -> hanya sinyal skor 5/5
+  python backtest.py --mundur 30         -> 30 hari SEBELUM 30 hari terakhir (uji periode lain)
+  python backtest.py --min-atr 0.5       -> bandingkan dengan batas ATR lama
   python backtest.py --tp1 1.0 --tp2 2.0 --tahan 16 --sl-atr 1.5
   python backtest.py --bantuan           -> semua pilihan
 """
@@ -119,7 +121,7 @@ def ambil_kline(simbol, interval_menit, mulai_ms, akhir_ms):
 def ambil_kline_cache(simbol, interval_menit, mulai_ms, akhir_ms):
     """Sama seperti ambil_kline, tapi disimpan ke folder cache (berlaku 6 jam)."""
     os.makedirs(FOLDER_CACHE, exist_ok=True)
-    path = os.path.join(FOLDER_CACHE, f"{simbol}_{interval_menit}_{mulai_ms}.json")
+    path = os.path.join(FOLDER_CACHE, f"{simbol}_{interval_menit}_{mulai_ms}_{akhir_ms}.json")
     if os.path.exists(path) and time.time() - os.path.getmtime(path) < UMUR_CACHE_DETIK:
         try:
             with open(path, encoding="utf-8") as f:
@@ -344,6 +346,7 @@ def daftar_koin(jumlah):
 def tambah_pilihan_trade(ap):
     """Pilihan aturan trade yang bisa diubah tanpa mengedit file."""
     ap.add_argument("--min-skor", type=int, default=None, help="skor minimal sinyal (default: sama dengan bot, 4)")
+    ap.add_argument("--min-atr", type=float, default=None, help="ATR 1h minimal dalam persen (default: sama dengan bot)")
     ap.add_argument("--pullback", type=float, default=ENTRY_PULLBACK_ATR, help="jarak limit entry dalam ATR1h")
     ap.add_argument("--sl-atr", type=float, default=SL_ATR, help="jarak SL dalam ATR1h")
     ap.add_argument("--tp1", type=float, default=TP1_R, help="TP1 dalam R")
@@ -360,7 +363,9 @@ def terapkan_pilihan_trade(arg):
     BIAYA_MAKER, BIAYA_TAKER = arg.maker / 100, arg.taker / 100
     if arg.min_skor is not None:
         bot.MIN_SKOR = arg.min_skor
-    print(f"[ATURAN] skor >= {bot.MIN_SKOR} | entry limit {ENTRY_PULLBACK_ATR} ATR | "
+    if arg.min_atr is not None:
+        bot.MIN_ATR_PERSEN = arg.min_atr
+    print(f"[ATURAN] skor >= {bot.MIN_SKOR} | ATR >= {bot.MIN_ATR_PERSEN}% | entry limit {ENTRY_PULLBACK_ATR} ATR | "
           f"SL {SL_ATR} ATR | TP1 {TP1_R}R ({PORSI_TP1:.0%}) | TP2 {TP2_R}R | "
           f"tahan {MAX_TAHAN_15M * 15 // 60}j{MAX_TAHAN_15M * 15 % 60:02d}m | "
           f"maker {BIAYA_MAKER * 100:.3f}% taker {BIAYA_TAKER * 100:.3f}%")
@@ -376,15 +381,22 @@ def main():
     ap.add_argument("--hari", type=int, default=30, help="periode backtest (hari)")
     ap.add_argument("--koin", type=int, default=40, help="jumlah koin teramai")
     ap.add_argument("--simbol", default="", help="daftar simbol, pisahkan koma")
+    ap.add_argument("--mundur", type=int, default=0,
+                    help="geser periode ke belakang sekian hari (uji periode lain yang tidak tumpang tindih)")
     tambah_pilihan_trade(ap)
     arg = ap.parse_args()
 
-    sekarang = int(time.time() * 1000) // MENIT_15 * MENIT_15
+    # Batas akhir dibulatkan ke 6 jam supaya cache bisa dipakai ulang
+    # (sebelumnya berubah tiap 15 menit sehingga cache jarang terpakai)
+    enam_jam = 6 * JAM_1
+    sekarang = int(time.time() * 1000) // enam_jam * enam_jam - arg.mundur * 24 * JAM_1
     mulai_periode = sekarang - arg.hari * 24 * JAM_1
     pemanasan = (JENDELA + 30) * JAM_1                # candle tambahan untuk indikator
     mulai_data = mulai_periode - pemanasan
 
-    print(f"\n=== BACKTEST SCREENER | {arg.hari} hari ===")
+    from datetime import datetime
+    tgl = lambda ms: datetime.fromtimestamp(ms / 1000, bot.WIB).strftime("%d %b %Y")
+    print(f"\n=== BACKTEST SCREENER | {arg.hari} hari: {tgl(mulai_periode)} - {tgl(sekarang)} ===")
     terapkan_pilihan_trade(arg)
     if arg.simbol:
         koin = [s.strip().upper() for s in arg.simbol.split(",") if s.strip()]

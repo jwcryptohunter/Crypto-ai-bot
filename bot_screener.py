@@ -61,7 +61,9 @@ BYBIT_DOMAINS = ["https://api.bybit.com", "https://api.bytick.com"]
 
 MIN_TURNOVER_24H = 20_000_000   # minimal nilai transaksi 24 jam (USD)
 MAX_KOIN_DICEK = 40             # cek 40 koin teramai saja (hemat waktu)
-MIN_ATR_PERSEN = 0.5            # minimal gerak rata-rata per candle 1h (%)
+MIN_ATR_PERSEN = 1.0            # minimal gerak rata-rata per candle 1h (%)
+                                # (backtest: koin ATR < 1% tergerus biaya, rata-rata -0.15R)
+VOL_KUAT = 2.5                  # volume 15m >= 2.5x rata-rata diberi tanda 🔥 (info saja)
 MIN_SKOR = 4                    # hanya tampilkan kandidat skor >= 4 dari 5
 JUMLAH_KANDIDAT = 5             # maksimal kandidat per arah (long/short)
 JEDA_REQUEST = 0.15             # jeda antar request (detik)
@@ -425,6 +427,8 @@ def format_pesan(longs, shorts, btc_naik, jumlah_dicek):
         for i, k in enumerate(daftar, 1):
             ulang = k.get("ulang", 1)
             label = "🆕" if ulang <= 1 else f"🔁{ulang}x"
+            if k.get("rasio_vol", 0) >= VOL_KUAT:
+                label += "🔥"
             s += (f"{i}. {label} <b>{k['simbol']}</b> {format_harga(k['harga'])} "
                   f"({k['change24']:+.1f}%) skor {k['skor']}/5\n")
             s += (f"   ATR1h {k['atr_persen']:.1f}% | {format_uang(k['turnover'])} | "
@@ -436,7 +440,7 @@ def format_pesan(longs, shorts, btc_naik, jumlah_dicek):
 
     p += blok("🟢 KANDIDAT LONG", longs)
     p += blok("🔴 KANDIDAT SHORT", shorts)
-    p += "🆕 = baru masuk daftar | 🔁3x = muncul 3 kali berturut-turut\n"
+    p += f"🆕 = baru masuk daftar | 🔁3x = muncul 3 kali berturut-turut | 🔥 = volume ≥ {VOL_KUAT:g}x\n"
     p += "📸 Buka chart 15m kandidat, kirim screenshot untuk dianalisa &amp; dibuatkan setup.\n"
     p += "<i>Poin makro memakai arah BTC; cek sendiri jadwal berita besar (CPI/FOMC).</i>"
     return p
