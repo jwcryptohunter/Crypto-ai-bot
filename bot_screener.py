@@ -20,6 +20,7 @@ Cara menjalankan:
   python bot_screener.py --loop   -> jalan OTOMATIS tiap jam (menit ke-1)
 """
 
+import csv
 import json
 import os
 import sys
@@ -97,6 +98,13 @@ CADANGAN_SAHAM = {
     "MSFTUSDT", "COINUSDT", "MSTRUSDT", "HOODUSDT", "SNDKUSDT", "SPCXUSDT",
     "NVDLUSDT", "AMDUSDT", "NFLXUSDT", "PLTRUSDT", "CRCLUSDT",
 }
+
+# Forward-log: setiap kandidat dicatat ke CSV untuk dinilai belakangan
+# dengan nilai_forward.py (hasil nyata dari candle sesudah sinyal).
+CATAT_KANDIDAT = True
+FILE_LOG_KANDIDAT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kandidat_log.csv")
+KOLOM_LOG = ["waktu_wib", "ts_ms", "simbol", "arah", "skor", "harga_ref", "harga_ticker",
+             "atr1h", "change24", "funding", "rasio_vol", "ulang", "peringatan", "alasan"]
 
 # Koin yang tidak perlu dipantau (stablecoin, dll.)
 KECUALIKAN = {"USDCUSDT", "USDEUSDT", "FDUSDUSDT", "DAIUSDT", "TUSDUSDT"}
@@ -468,6 +476,32 @@ def tandai_ulang(daftar, arah, state):
     state["kandidat"][arah] = baru
 
 
+def catat_kandidat(longs, shorts):
+    """
+    Tambahkan kandidat jam ini ke kandidat_log.csv.
+    ts_ms = waktu tutup candle 15m terakhir yang dipakai (UTC, milidetik).
+    Candle SESUDAH waktu ini dipakai nilai_forward.py untuk menilai hasilnya.
+    """
+    ts_ms = int(time.time() * 1000) // 900_000 * 900_000
+    baru = not os.path.exists(FILE_LOG_KANDIDAT)
+    try:
+        with open(FILE_LOG_KANDIDAT, "a", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            if baru:
+                w.writerow(KOLOM_LOG)
+            for arah, daftar in (("LONG", longs), ("SHORT", shorts)):
+                for k in daftar:
+                    w.writerow([
+                        jam_wib(), ts_ms, k["simbol"], arah, k["skor"],
+                        k["harga_ref"], k["harga"], k["atr1h"],
+                        round(k["change24"], 3), round(k["funding"], 5),
+                        round(k["rasio_vol"], 3), k.get("ulang", 1),
+                        " | ".join(k.get("peringatan", [])), ", ".join(k["alasan"]),
+                    ])
+    except Exception as e:
+        print(f"[PERINGATAN] Gagal menulis {FILE_LOG_KANDIDAT}: {e}")
+
+
 # ============================================================
 # 6. SATU KALI SCREENING
 # ============================================================
@@ -545,7 +579,9 @@ def jalankan_sekali(state):
             # "harga" tetap harga terkini dari ticker (untuk ditampilkan);
             # indikator sudah dihitung dari candle tertutup
             data = {**t, "atr_persen": ind["atr_persen"],
-                    "rasio_vol": ind["rasio_vol"]}
+                    "rasio_vol": ind["rasio_vol"],
+                    "atr1h": ind["atr1h"],          # untuk forward-log (SL/TP)
+                    "harga_ref": ind["harga"]}      # close 15m terakhir yang sudah tutup
             if skor_l >= MIN_SKOR:
                 longs.append({**data, "skor": skor_l, "alasan": alasan_l})
             if skor_s >= MIN_SKOR:
@@ -574,6 +610,8 @@ def jalankan_sekali(state):
     shorts = sorted(shorts, key=urut, reverse=True)[:JUMLAH_KANDIDAT]
     tandai_ulang(longs, "LONG", state)
     tandai_ulang(shorts, "SHORT", state)
+    if CATAT_KANDIDAT:
+        catat_kandidat(longs, shorts)
 
     pesan = format_pesan(longs, shorts, btc_naik, len(likuid))
     print("\n" + "=" * 50)
