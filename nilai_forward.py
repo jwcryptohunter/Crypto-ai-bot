@@ -15,8 +15,13 @@ lagi hanya kandidat baru yang perlu mengambil data dari Bybit.
 
 Jalankan dari Termux (WARP menyala kalau pakai data seluler):
   python nilai_forward.py
+  python nilai_forward.py --min-skor 5 --tp2 2.0   (pilihan sama seperti backtest.py)
+
+Catatan: kandidat_hasil.csv menyimpan hasil per aturan. Kalau aturan diubah,
+hapus dulu file itu (rm kandidat_hasil.csv) supaya semua dinilai ulang.
 """
 
+import argparse
 import csv
 import os
 import sys
@@ -28,7 +33,6 @@ from backtest import MENIT_15
 FOLDER = os.path.dirname(os.path.abspath(__file__))
 FILE_LOG = os.path.join(FOLDER, "kandidat_log.csv")
 FILE_HASIL = os.path.join(FOLDER, "kandidat_hasil.csv")
-HORIZON_MS = (bt.ENTRY_BERLAKU_15M + bt.MAX_TAHAN_15M + 1) * MENIT_15
 
 
 def kunci(row):
@@ -43,6 +47,12 @@ def baca_csv(path):
 
 
 def main():
+    ap = argparse.ArgumentParser(description="Nilai hasil kandidat_log.csv", add_help=False)
+    ap.add_argument("--bantuan", "-h", "--help", action="help", help="tampilkan semua pilihan")
+    bt.tambah_pilihan_trade(ap)
+    bt.terapkan_pilihan_trade(ap.parse_args())
+    horizon_ms = (bt.ENTRY_BERLAKU_15M + bt.MAX_TAHAN_15M + 1) * MENIT_15
+
     log = baca_csv(FILE_LOG)
     if not log:
         print(f"[INFO] {FILE_LOG} belum ada atau kosong. Biarkan bot jalan dulu beberapa jam.")
@@ -55,6 +65,8 @@ def main():
     sibuk_sampai, hasil_semua, menunggu, dilewati = {}, [], 0, 0
     for row in log:
         ts, simbol, arah = int(row["ts_ms"]), row["simbol"], row["arah"]
+        if int(row["skor"]) < bt.bot.MIN_SKOR:
+            continue
         if ts < sibuk_sampai.get(simbol, 0):
             dilewati += 1                              # koin masih punya trade aktif
             continue
@@ -65,11 +77,11 @@ def main():
             hasil = {"hasil": h["hasil"], "r": float(h["r"]),
                      "ts_selesai": int(h["ts_selesai"]) if h["ts_selesai"] else None}
         else:
-            if ts + HORIZON_MS > sekarang:
+            if ts + horizon_ms > sekarang:
                 menunggu += 1                          # belum cukup waktu untuk dinilai
-                sibuk_sampai[simbol] = ts + HORIZON_MS
+                sibuk_sampai[simbol] = ts + horizon_ms
                 continue
-            candle = bt.ambil_kline(simbol, 15, ts, ts + HORIZON_MS)
+            candle = bt.ambil_kline(simbol, 15, ts, ts + horizon_ms)
             if candle is None:
                 print(f"[GAGAL] Data {simbol} tidak bisa diambil. Cek internet/WARP.")
                 sys.exit(1)

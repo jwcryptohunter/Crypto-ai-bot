@@ -13,7 +13,7 @@ lalu mensimulasikan trade dengan aturan mekanis:
   4. TP1 = TP1_R x R (tutup PORSI_TP1 posisi), lalu SL sisa digeser ke breakeven
   5. TP2 = TP2_R x R untuk sisa posisi
   6. Batas waktu: posisi ditutup di harga pasar setelah MAX_TAHAN_15M candle
-  7. Biaya: BIAYA per sisi (default taker 0.055%), slippage untuk SL/BE/time-stop
+  7. Biaya: entry limit & TP = maker, SL/BE/time-stop = taker + slippage
 
 Aturan konservatif: kalau SL dan TP tersentuh di candle 15m yang sama,
 dianggap SL lebih dulu. Satu koin hanya boleh punya satu trade aktif.
@@ -31,6 +31,9 @@ Contoh:
   python backtest.py                     -> 30 hari, 40 koin teramai
   python backtest.py --hari 60 --koin 20
   python backtest.py --simbol BTCUSDT,ETHUSDT,SOLUSDT
+  python backtest.py --min-skor 5        -> hanya sinyal skor 5/5
+  python backtest.py --tp1 1.0 --tp2 2.0 --tahan 16 --sl-atr 1.5
+  python backtest.py --bantuan           -> semua pilihan
 """
 
 import argparse
@@ -49,14 +52,19 @@ except ImportError:
 # ------------------------------------------------------------
 # PARAMETER SIMULASI (silakan diubah)
 # ------------------------------------------------------------
+# Nilai default disesuaikan dengan cara trade selama ini (dari jurnal:
+# SUI, DOT, AAVE, BTC, PENDLE, STRK): TP1 ~1.3R, TP2 ~3R, tahan sampai ~5 jam,
+# satu order limit + TP parsial 50/50 + SL ke breakeven setelah TP1.
+# Semua bisa diubah lewat pilihan perintah (lihat --bantuan).
 ENTRY_PULLBACK_ATR = 0.3    # limit dipasang 0.3 x ATR1h di bawah (long) / di atas (short) harga ref
 ENTRY_BERLAKU_15M = 4       # limit berlaku 4 candle 15m (1 jam, sampai scan berikutnya)
 SL_ATR = 1.0                # jarak SL = 1 x ATR1h
-TP1_R = 1.0                 # TP1 di 1R
-TP2_R = 2.0                 # TP2 di 2R
+TP1_R = 1.3                 # TP1 di 1.3R
+TP2_R = 3.0                 # TP2 di 3R
 PORSI_TP1 = 0.5             # 50% ditutup di TP1, sisa 50% ke TP2
-MAX_TAHAN_15M = 16          # maksimal tahan 4 jam (16 x 15m), lalu tutup di harga pasar
-BIAYA = 0.00055             # 0.055% per sisi (taker), dikenakan di entry dan setiap exit
+MAX_TAHAN_15M = 20          # maksimal tahan 5 jam (20 x 15m), lalu tutup di harga pasar
+BIAYA_MAKER = 0.0002        # 0.02%: entry limit & TP limit
+BIAYA_TAKER = 0.00055       # 0.055%: SL, breakeven, dan tutup karena waktu habis (order pasar/stop)
 SLIPPAGE = 0.0005           # 0.05% merugikan untuk exit stop/market (SL, BE, time-stop)
 
 IKUTI_BATAS_KANDIDAT = True # True = hanya top JUMLAH_KANDIDAT per arah per jam (seperti Telegram)
@@ -162,11 +170,11 @@ def simulasi_trade(arah, rencana, candle_sesudah):
     def slip(harga):            # exit stop/market lebih buruk karena slippage
         return harga * (1 - s * SLIPPAGE)
 
-    exits = []                  # (porsi, harga_exit)
+    exits = []                  # (porsi, harga_exit, tarif_biaya)
 
     def selesai(hasil, ts):
-        pnl = sum(p * s * (h - entry) for p, h in exits)
-        biaya = BIAYA * (entry + sum(p * h for p, h in exits))
+        pnl = sum(p * s * (h - entry) for p, h, _ in exits)
+        biaya = BIAYA_MAKER * entry + sum(p * h * f for p, h, f in exits)
         return {"hasil": hasil, "r": round((pnl - biaya) / risiko, 4), "ts_selesai": ts}
 
     # Fase 1: menunggu limit terisi
@@ -183,7 +191,7 @@ def simulasi_trade(arah, rencana, candle_sesudah):
 
     c = candle_sesudah[i_isi]
     if kena_bawah(c, sl):       # terisi lalu langsung kena SL di candle yang sama (konservatif)
-        exits.append((1.0, slip(sl)))
+        exits.append((1.0, slip(sl), BIAYA_TAKER))
         return selesai("SL", c["ts"] + MENIT_15)
 
     # Fase 2: posisi terbuka
@@ -193,19 +201,19 @@ def simulasi_trade(arah, rencana, candle_sesudah):
         return {"hasil": "DATA_KURANG", "r": 0.0, "ts_selesai": None}
     for c in candle_sesudah[i_isi + 1:akhir]:
         if kena_bawah(c, sl_aktif):                     # SL dicek dulu (konservatif)
-            exits.append((sisa, slip(sl_aktif)))
+            exits.append((sisa, slip(sl_aktif), BIAYA_TAKER))
             return selesai("TP1_BE" if tp1_kena else "SL", c["ts"] + MENIT_15)
         if not tp1_kena and kena_atas(c, tp1):
-            exits.append((PORSI_TP1, tp1))
+            exits.append((PORSI_TP1, tp1, BIAYA_MAKER))
             sisa -= PORSI_TP1
             tp1_kena, sl_aktif = True, entry            # SL sisa ke breakeven
             continue                                    # TP2 baru dicek candle berikutnya
         if tp1_kena and kena_atas(c, tp2):
-            exits.append((sisa, tp2))
+            exits.append((sisa, tp2, BIAYA_MAKER))
             return selesai("TP2", c["ts"] + MENIT_15)
 
     terakhir = candle_sesudah[akhir - 1]
-    exits.append((sisa, slip(terakhir["close"])))
+    exits.append((sisa, slip(terakhir["close"]), BIAYA_TAKER))
     return selesai("TP1_WAKTU" if tp1_kena else "WAKTU", terakhir["ts"] + MENIT_15)
 
 
@@ -331,13 +339,44 @@ def daftar_koin(jumlah):
 
 
 # ============================================================
-# 5. PROGRAM UTAMA
+# 5. PILIHAN PERINTAH (dipakai juga oleh nilai_forward.py)
+# ============================================================
+def tambah_pilihan_trade(ap):
+    """Pilihan aturan trade yang bisa diubah tanpa mengedit file."""
+    ap.add_argument("--min-skor", type=int, default=None, help="skor minimal sinyal (default: sama dengan bot, 4)")
+    ap.add_argument("--pullback", type=float, default=ENTRY_PULLBACK_ATR, help="jarak limit entry dalam ATR1h")
+    ap.add_argument("--sl-atr", type=float, default=SL_ATR, help="jarak SL dalam ATR1h")
+    ap.add_argument("--tp1", type=float, default=TP1_R, help="TP1 dalam R")
+    ap.add_argument("--tp2", type=float, default=TP2_R, help="TP2 dalam R")
+    ap.add_argument("--tahan", type=int, default=MAX_TAHAN_15M, help="maksimal tahan, jumlah candle 15m")
+    ap.add_argument("--maker", type=float, default=BIAYA_MAKER * 100, help="biaya maker dalam persen")
+    ap.add_argument("--taker", type=float, default=BIAYA_TAKER * 100, help="biaya taker dalam persen")
+
+
+def terapkan_pilihan_trade(arg):
+    global ENTRY_PULLBACK_ATR, SL_ATR, TP1_R, TP2_R, MAX_TAHAN_15M, BIAYA_MAKER, BIAYA_TAKER
+    ENTRY_PULLBACK_ATR, SL_ATR = arg.pullback, arg.sl_atr
+    TP1_R, TP2_R, MAX_TAHAN_15M = arg.tp1, arg.tp2, arg.tahan
+    BIAYA_MAKER, BIAYA_TAKER = arg.maker / 100, arg.taker / 100
+    if arg.min_skor is not None:
+        bot.MIN_SKOR = arg.min_skor
+    print(f"[ATURAN] skor >= {bot.MIN_SKOR} | entry limit {ENTRY_PULLBACK_ATR} ATR | "
+          f"SL {SL_ATR} ATR | TP1 {TP1_R}R ({PORSI_TP1:.0%}) | TP2 {TP2_R}R | "
+          f"tahan {MAX_TAHAN_15M * 15 // 60}j{MAX_TAHAN_15M * 15 % 60:02d}m | "
+          f"maker {BIAYA_MAKER * 100:.3f}% taker {BIAYA_TAKER * 100:.3f}%")
+
+
+# ============================================================
+# 6. PROGRAM UTAMA
 # ============================================================
 def main():
-    ap = argparse.ArgumentParser(description="Backtest aturan skor bot_screener")
+    ap = argparse.ArgumentParser(description="Backtest aturan skor bot_screener",
+                                 add_help=False)
+    ap.add_argument("--bantuan", "-h", "--help", action="help", help="tampilkan semua pilihan")
     ap.add_argument("--hari", type=int, default=30, help="periode backtest (hari)")
     ap.add_argument("--koin", type=int, default=40, help="jumlah koin teramai")
     ap.add_argument("--simbol", default="", help="daftar simbol, pisahkan koma")
+    tambah_pilihan_trade(ap)
     arg = ap.parse_args()
 
     sekarang = int(time.time() * 1000) // MENIT_15 * MENIT_15
@@ -346,6 +385,7 @@ def main():
     mulai_data = mulai_periode - pemanasan
 
     print(f"\n=== BACKTEST SCREENER | {arg.hari} hari ===")
+    terapkan_pilihan_trade(arg)
     if arg.simbol:
         koin = [s.strip().upper() for s in arg.simbol.split(",") if s.strip()]
     else:
