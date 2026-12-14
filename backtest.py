@@ -323,9 +323,7 @@ def daftar_koin(jumlah):
     tickers = bot.ambil_tickers()
     if not tickers:
         return None
-    sembunyi = set()
-    if not bot.TAMPILKAN_SAHAM:
-        sembunyi |= (bot.ambil_simbol_tipe("stock") or set()) | bot.CADANGAN_SAHAM
+    sembunyi = bot.simbol_disembunyikan()
     likuid = [t for t in tickers
               if t["turnover"] >= bot.MIN_TURNOVER_24H and t["simbol"] not in sembunyi]
     likuid.sort(key=lambda t: t["turnover"], reverse=True)
