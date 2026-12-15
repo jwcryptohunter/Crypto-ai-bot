@@ -62,7 +62,7 @@ BYBIT_DOMAINS = ["https://api.bybit.com", "https://api.bytick.com"]
 MIN_TURNOVER_24H = 20_000_000   # minimal nilai transaksi 24 jam (USD)
 MAX_KOIN_DICEK = 40             # cek 40 koin teramai saja (hemat waktu)
 MIN_ATR_PERSEN = 0.5            # minimal gerak rata-rata per candle 1h (%)
-                                # (backtest: koin ATR < 1% tergerus biaya, rata-rata -0.15R)
+                                # (backtest gabungan 60 hari: ATR <1% dan >=1% sama-sama sekitar -0.05R)
 VOL_KUAT = 2.5                  # volume 15m >= 2.5x rata-rata diberi tanda 🔥 (info saja)
 MIN_SKOR = 4                    # hanya tampilkan kandidat skor >= 4 dari 5
 JUMLAH_KANDIDAT = 5             # maksimal kandidat per arah (long/short)
@@ -112,7 +112,21 @@ CADANGAN_SAHAM = {
 CATAT_KANDIDAT = True
 FILE_LOG_KANDIDAT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kandidat_log.csv")
 KOLOM_LOG = ["waktu_wib", "ts_ms", "simbol", "arah", "skor", "harga_ref", "harga_ticker",
-             "atr1h", "change24", "funding", "rasio_vol", "ulang", "peringatan", "alasan"]
+             "atr1h", "change24", "funding", "rasio_vol", "ulang", "peringatan", "alasan",
+             "bias_harian", "fng", "jam_ke_rilis", "rilis"]
+
+# Konteks pasar yang ikut DICATAT di forward-log (tidak mengubah skor/sinyal).
+# Dipakai saat review untuk menguji: apakah sinyal searah bias harian lebih
+# sering menang, apakah SHORT saat takut ekstrem sering kena pantulan, dan
+# apakah sinyal dekat jam rilis data makro lebih sering kena SL.
+CATAT_KONTEKS = True
+URL_FEAR_GREED = "https://api.alternative.me/fng/?limit=1"
+URL_KALENDER = [
+    "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+    "https://nfs.faireconomy.media/ff_calendar_nextweek.json",
+]
+JAM_SIMPAN_KONTEKS = 3          # F&G & kalender diambil ulang paling cepat tiap 3 jam
+JAM_RILIS_DICATAT = 48          # rilis makro lebih jauh dari 48 jam tidak dicatat
 
 # Koin yang tidak perlu dipantau (stablecoin, dll.)
 KECUALIKAN = {"USDCUSDT", "USDEUSDT", "FDUSDUSDT", "DAIUSDT", "TUSDUSDT"}
@@ -372,6 +386,133 @@ def nilai_checklist(ind, arah, btc_naik):
 
 
 # ============================================================
+# 3b. KONTEKS PASAR (hanya dicatat & ditampilkan, TIDAK mengubah skor)
+# ============================================================
+def ambil_json_luar(url):
+    """GET JSON dari situs selain Bybit. None jika gagal (tidak mengganggu screening)."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (screener)"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception as e:
+        print(f"[PERINGATAN] Konteks gagal diambil dari {url.split('/')[2]}: {type(e).__name__}")
+        return None
+
+
+def hitung_bias_harian():
+    """
+    Bias harian, aturan SAMA dengan laporan pagi (main.py):
+      harga BTC vs EMA50 harian  +  EMA21 vs EMA50 di candle 4 jam
+    Keduanya naik = "LONG", keduanya turun = "SHORT", berlawanan = "NETRAL".
+    """
+    harian = ambil_candle("BTCUSDT", "D")
+    empat_jam = ambil_candle("BTCUSDT", "240")
+    if not harian or not empat_jam:
+        return ""
+    tutup_h = [c["close"] for c in harian]
+    tutup_4 = [c["close"] for c in empat_jam]
+    skor = (1 if tutup_h[-1] > ema(tutup_h, 50)[-1] else -1)
+    skor += (1 if ema(tutup_4, 21)[-1] > ema(tutup_4, 50)[-1] else -1)
+    return "LONG" if skor == 2 else "SHORT" if skor == -2 else "NETRAL"
+
+
+def ambil_fng():
+    data = ambil_json_luar(URL_FEAR_GREED)
+    try:
+        return int(data["data"][0]["value"])
+    except (TypeError, KeyError, IndexError, ValueError):
+        return None
+
+
+def ambil_agenda_makro():
+    """Daftar rilis data AS berdampak besar: [(waktu_utc_iso, judul), ...]. None jika gagal."""
+    hasil, berhasil = {}, False
+    for url in URL_KALENDER:
+        data = ambil_json_luar(url)
+        if not isinstance(data, list):
+            continue
+        berhasil = True
+        for ev in data:
+            try:
+                if ev.get("country") != "USD" or ev.get("impact") != "High":
+                    continue
+                w = datetime.fromisoformat(str(ev["date"]))
+                if w.tzinfo is None:
+                    w = w.replace(tzinfo=timezone.utc)
+                w = w.astimezone(timezone.utc)
+                hasil[(w.isoformat(), ev.get("title", "?"))] = True
+            except (KeyError, TypeError, ValueError):
+                continue
+    return sorted(hasil) if berhasil else None
+
+
+def rilis_terdekat(agenda, sekarang=None):
+    """
+    Rilis makro terdekat dari sekarang: (jam, judul).
+    jam positif = rilis akan datang, negatif = sudah lewat. ("", "") jika tidak ada.
+    """
+    if not agenda:
+        return "", ""
+    sekarang = sekarang or datetime.now(timezone.utc)
+    terbaik = None
+    for iso, judul in agenda:
+        jam = (datetime.fromisoformat(iso) - sekarang).total_seconds() / 3600
+        if abs(jam) <= JAM_RILIS_DICATAT and (terbaik is None or abs(jam) < abs(terbaik[0])):
+            terbaik = (jam, judul)
+    if terbaik is None:
+        return "", ""
+    return round(terbaik[0], 1), terbaik[1]
+
+
+def ambil_konteks(state):
+    """
+    Kumpulkan konteks pasar. F&G & kalender disimpan di state supaya tidak
+    diambil tiap jam (hemat & sopan ke situs gratis). Selalu aman: kalau
+    sumber gagal, nilainya kosong dan screening tetap jalan.
+    """
+    konteks = {"bias": "", "fng": None, "jam_rilis": "", "rilis": ""}
+    if not CATAT_KONTEKS:
+        return konteks
+    try:
+        konteks["bias"] = hitung_bias_harian()
+    except Exception as e:
+        print(f"[PERINGATAN] Bias harian gagal dihitung: {e}")
+
+    simpan = state.get("konteks_simpan") or {}
+    umur = time.time() - simpan.get("waktu", 0)
+    if umur > JAM_SIMPAN_KONTEKS * 3600:
+        fng = ambil_fng()
+        agenda = ambil_agenda_makro()
+        simpan = {
+            "waktu": time.time() if (fng is not None and agenda is not None) else simpan.get("waktu", 0),
+            "fng": fng if fng is not None else simpan.get("fng"),
+            "agenda": agenda if agenda is not None else simpan.get("agenda", []),
+        }
+        state["konteks_simpan"] = simpan
+    konteks["fng"] = simpan.get("fng")
+    konteks["jam_rilis"], konteks["rilis"] = rilis_terdekat(simpan.get("agenda") or [])
+    return konteks
+
+
+def baris_konteks(konteks):
+    """Satu baris ringkas untuk pesan Telegram. Kosong jika tidak ada data."""
+    bagian = []
+    ikon = {"LONG": "🟢", "SHORT": "🔴", "NETRAL": "⚪"}
+    if konteks.get("bias"):
+        bagian.append(f"🧭 Bias harian {ikon.get(konteks['bias'], '')} {konteks['bias']}")
+    if konteks.get("fng") is not None:
+        bagian.append(f"F&amp;G {konteks['fng']}")
+    jam = konteks.get("jam_rilis")
+    if jam != "" and jam is not None:
+        judul = konteks.get("rilis", "").replace("&", "&amp;").replace("<", "&lt;")
+        if 0 <= jam <= 3:
+            bagian.append(f"⚠️ {judul} {jam:g} jam lagi")
+        elif -1 <= jam < 0:
+            bagian.append(f"⚠️ {judul} baru rilis")
+    return " | ".join(bagian)
+
+
+# ============================================================
 # 4. FORMAT & KIRIM
 # ============================================================
 def format_harga(n):
@@ -414,11 +555,15 @@ def peringatan(k, arah):
     return hasil
 
 
-def format_pesan(longs, shorts, btc_naik, jumlah_dicek):
+def format_pesan(longs, shorts, btc_naik, jumlah_dicek, konteks=None):
     """Susun pesan Telegram (HTML)."""
     p = "🔎 <b>WATCHLIST SCREENER BYBIT</b>\n"
     p += f"📅 {jam_wib()}\n"
-    p += f"₿ BTC 1h: {'🟢 naik' if btc_naik else '🔴 turun'} | dicek {jumlah_dicek} koin\n\n"
+    p += f"₿ BTC 1h: {'🟢 naik' if btc_naik else '🔴 turun'} | dicek {jumlah_dicek} koin\n"
+    info = baris_konteks(konteks or {})
+    if info:
+        p += info + "\n"
+    p += "\n"
 
     def blok(judul, daftar):
         s = f"<b>{judul}</b>\n"
@@ -442,7 +587,7 @@ def format_pesan(longs, shorts, btc_naik, jumlah_dicek):
     p += blok("🔴 KANDIDAT SHORT", shorts)
     p += f"🆕 = baru masuk daftar | 🔁3x = muncul 3 kali berturut-turut | 🔥 = volume ≥ {VOL_KUAT:g}x\n"
     p += "📸 Buka chart 15m kandidat, kirim screenshot untuk dianalisa &amp; dibuatkan setup.\n"
-    p += "<i>Poin makro memakai arah BTC; cek sendiri jadwal berita besar (CPI/FOMC).</i>"
+    p += "<i>Skor memakai arah BTC 1h. Bias harian, F&amp;G &amp; jadwal rilis hanya info/dicatat, belum mengubah skor.</i>"
     return p
 
 
@@ -513,13 +658,42 @@ def tandai_ulang(daftar, arah, state):
     state["kandidat"][arah] = baru
 
 
-def catat_kandidat(longs, shorts):
+def siapkan_file_log():
+    """
+    Pastikan header kandidat_log.csv sesuai KOLOM_LOG. File lama (kolom lebih
+    sedikit) diubah otomatis: baris lama tetap ada, kolom baru dibiarkan kosong.
+    """
+    if not os.path.exists(FILE_LOG_KANDIDAT):
+        return
+    with open(FILE_LOG_KANDIDAT, newline="", encoding="utf-8") as f:
+        baris = list(csv.reader(f))
+    if not baris or baris[0] == KOLOM_LOG:
+        return
+    lama = baris[0]
+    with open(FILE_LOG_KANDIDAT + ".bak", "w", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerows(baris)                 # cadangan sebelum diubah
+    with open(FILE_LOG_KANDIDAT, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(KOLOM_LOG)
+        for b in baris[1:]:
+            d = dict(zip(lama, b))
+            w.writerow([d.get(k, "") for k in KOLOM_LOG])
+    print(f"[INFO] {os.path.basename(FILE_LOG_KANDIDAT)} diperbarui ke format baru "
+          f"(cadangan: {os.path.basename(FILE_LOG_KANDIDAT)}.bak)")
+
+
+def catat_kandidat(longs, shorts, konteks=None):
     """
     Tambahkan kandidat jam ini ke kandidat_log.csv.
     ts_ms = waktu tutup candle 15m terakhir yang dipakai (UTC, milidetik).
     Candle SESUDAH waktu ini dipakai nilai_forward.py untuk menilai hasilnya.
     """
     ts_ms = int(time.time() * 1000) // 900_000 * 900_000
+    konteks = konteks or {}
+    try:
+        siapkan_file_log()
+    except Exception as e:
+        print(f"[PERINGATAN] Gagal memeriksa format {FILE_LOG_KANDIDAT}: {e}")
     baru = not os.path.exists(FILE_LOG_KANDIDAT)
     try:
         with open(FILE_LOG_KANDIDAT, "a", newline="", encoding="utf-8") as f:
@@ -534,6 +708,9 @@ def catat_kandidat(longs, shorts):
                         round(k["change24"], 3), round(k["funding"], 5),
                         round(k["rasio_vol"], 3), k.get("ulang", 1),
                         " | ".join(k.get("peringatan", [])), ", ".join(k["alasan"]),
+                        konteks.get("bias", ""),
+                        "" if konteks.get("fng") is None else konteks["fng"],
+                        konteks.get("jam_rilis", ""), konteks.get("rilis", ""),
                     ])
     except Exception as e:
         print(f"[PERINGATAN] Gagal menulis {FILE_LOG_KANDIDAT}: {e}")
@@ -639,14 +816,15 @@ def jalankan_sekali(state):
     shorts = sorted(shorts, key=urut, reverse=True)[:JUMLAH_KANDIDAT]
     tandai_ulang(longs, "LONG", state)
     tandai_ulang(shorts, "SHORT", state)
+    konteks = ambil_konteks(state)
     if CATAT_KANDIDAT:
-        catat_kandidat(longs, shorts)
+        catat_kandidat(longs, shorts, konteks)
 
-    pesan = format_pesan(longs, shorts, btc_naik, len(likuid))
+    pesan = format_pesan(longs, shorts, btc_naik, len(likuid), konteks)
     print("\n" + "=" * 50)
     # Tampilkan versi terminal tanpa tag HTML
     print(pesan.replace("<b>", "").replace("</b>", "").replace("<i>", "")
-               .replace("</i>", "").replace("&amp;", "&"))
+               .replace("</i>", "").replace("&amp;", "&").replace("&lt;", "<"))
     print("=" * 50 + "\n")
 
     if not longs and not shorts and not KIRIM_JIKA_KOSONG:

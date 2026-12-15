@@ -12,6 +12,10 @@ Membaca hasil backtest (backtest_trades.csv) atau forward-log
   3. Volatilitas      : ATR 1 jam dalam persen
   4. Jam sinyal (WIB) : sesi Asia / Eropa / Amerika
   5. Arah             : LONG vs SHORT
+  6. Bias harian      : sinyal searah / berlawanan / netral terhadap bias BTC
+  7. Fear & Greed     : sentimen saat sinyal muncul
+  8. Rilis makro      : sinyal dekat jam rilis data besar AS vs jauh
+  (6-8 hanya ada di forward-log yang dicatat setelah pembaruan konteks)
 
 Tidak perlu internet: hanya membaca file CSV yang sudah ada.
 
@@ -45,6 +49,13 @@ POIN = [
 ]
 
 
+def angka_atau_none(teks):
+    try:
+        return float(teks) if teks not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
 def baca(path):
     """Baca CSV dan ambil trade yang terisi (bukan TIDAK_TERISI / DATA_KURANG)."""
     with open(path, encoding="utf-8") as f:
@@ -66,6 +77,9 @@ def baca(path):
                 "atr_persen": atr / harga * 100 if harga else 0,
                 "vol": float(m.group(1)) if m else None,
                 "jam": datetime.fromtimestamp(ts / 1000, WIB).hour,
+                "bias": (r.get("bias_harian") or "").strip().upper(),
+                "fng": angka_atau_none(r.get("fng")),
+                "jam_rilis": angka_atau_none(r.get("jam_ke_rilis")),
             })
         except (KeyError, TypeError, ValueError):
             continue
@@ -130,6 +144,38 @@ def main():
     print("\n5) Arah:")
     for arah in ("LONG", "SHORT"):
         baris(arah, [t for t in trades if t["arah"] == arah])
+
+    # --- Konteks pasar (kolom baru forward-log) ---
+    berkonteks = [t for t in trades if t["bias"] or t["fng"] is not None]
+    print(f"\n6-8) Konteks pasar: {len(berkonteks)} trade punya data konteks")
+    if not berkonteks:
+        print("  Belum ada. Kolom ini baru terisi untuk kandidat yang dicatat setelah "
+              "bot_screener.py diperbarui.")
+    else:
+        print("\n6) Bias harian vs arah sinyal:")
+        baris("searah bias", [t for t in berkonteks if t["bias"] == t["arah"]])
+        baris("melawan bias", [t for t in berkonteks
+                               if t["bias"] in ("LONG", "SHORT") and t["bias"] != t["arah"]])
+        baris("bias netral", [t for t in berkonteks if t["bias"] == "NETRAL"])
+
+        print("\n7) Fear & Greed saat sinyal:")
+        ada_fng = [t for t in berkonteks if t["fng"] is not None]
+        for label, a, b in (("takut ekstrem <=20", 0, 20), ("takut 21-45", 21, 45),
+                            ("netral 46-55", 46, 55), ("serakah 56-79", 56, 79),
+                            ("serakah ekstrem >=80", 80, 100)):
+            baris(label, [t for t in ada_fng if a <= t["fng"] <= b])
+        print("  Kombinasi penting:")
+        baris("SHORT saat takut <=20", [t for t in ada_fng if t["fng"] <= 20 and t["arah"] == "SHORT"])
+        baris("LONG saat takut <=20", [t for t in ada_fng if t["fng"] <= 20 and t["arah"] == "LONG"])
+        baris("LONG saat serakah >=80", [t for t in ada_fng if t["fng"] >= 80 and t["arah"] == "LONG"])
+
+        print("\n8) Jarak ke rilis data makro AS (dampak besar):")
+        dekat_sebelum = [t for t in berkonteks if t["jam_rilis"] is not None and 0 <= t["jam_rilis"] <= 3]
+        dekat_sesudah = [t for t in berkonteks if t["jam_rilis"] is not None and -2 <= t["jam_rilis"] < 0]
+        jauh = [t for t in berkonteks if t not in dekat_sebelum and t not in dekat_sesudah]
+        baris("0-3 jam SEBELUM rilis", dekat_sebelum)
+        baris("0-2 jam SESUDAH rilis", dekat_sesudah)
+        baris("jauh dari rilis", jauh)
 
     print("\nCara membaca: perbedaan dua kelompok baru berarti kalau selisih 'rata2' "
           "lebih besar dari angka (±).\nKelompok bertanda ⚠️ <100 belum bisa dipercaya.")
