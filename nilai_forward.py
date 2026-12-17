@@ -51,6 +51,9 @@ def main():
     ap.add_argument("--bantuan", "-h", "--help", action="help", help="tampilkan semua pilihan")
     bt.tambah_pilihan_trade(ap)
     bt.terapkan_pilihan_trade(ap.parse_args())
+    if bt.MODE_ENTRY != "atr":
+        print("[INFO] nilai_forward.py baru mendukung --entry atr. Mode fibo hanya untuk backtest.py/gerbang.py.")
+        sys.exit(1)
     horizon_ms = (bt.ENTRY_BERLAKU_15M + bt.MAX_TAHAN_15M + 1) * MENIT_15
 
     log = baca_csv(FILE_LOG)
