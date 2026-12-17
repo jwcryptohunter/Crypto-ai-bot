@@ -64,6 +64,7 @@ MAKS_SETUP = 3                  # batas koin dipantau sekaligus (cegah overtradi
 JAM_BERLAKU_DEFAULT = 24        # masa berlaku setup (jam)
 PEMICU_DEFAULT = "rejection"    # "rejection" atau "ema"
 DETIK_SETELAH_TUTUP = 20        # cek candle 20 detik setelah candle 15m tutup
+DETIK_TUNGGU_PESAN = 10         # lama menunggu pesan Telegram per putaran (pendek = lebih tahan gangguan jaringan)
 FILE_STATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pantau_state.json")
 FILE_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pantau_log.csv")
 
@@ -535,35 +536,42 @@ def main():
     jadwal_cek = waktu_cek_berikut()
     while True:
         try:
+            # 1. Terima perintah Telegram. Kalau gagal, pengecekan candle TETAP jalan.
             sisa = jadwal_cek - time.time()
-            for teks in ambil_pesan(state, max(1, min(25, sisa))):
-                print(f"[PERINTAH] {teks}")
-                balasan = proses_perintah(state, teks)
-                if balasan:
-                    bot.kirim_telegram(balasan)
-                simpan_state(state)
+            try:
+                for teks in ambil_pesan(state, max(1, min(DETIK_TUNGGU_PESAN, sisa))):
+                    print(f"[PERINTAH] {teks}")
+                    balasan = proses_perintah(state, teks)
+                    if balasan:
+                        bot.kirim_telegram(balasan)
+                    simpan_state(state)
+                if gagal:
+                    print(f"[INFO] Koneksi Telegram pulih setelah {gagal}x gagal.")
+                gagal = 0
+            except Exception as e:
+                gagal += 1
+                kode = f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+                if gagal == 1 or gagal % 20 == 0:     # tidak membanjiri layar
+                    print(f"[PERINGATAN] Gagal menerima pesan Telegram ({kode}), "
+                          f"{gagal}x berturut-turut. Dicoba terus otomatis.")
+                if isinstance(e, urllib.error.HTTPError) and e.code == 409:
+                    print("[ERROR] Ada program lain yang juga membaca pesan bot (getUpdates/webhook).")
+                time.sleep(max(0, min(5 * min(gagal, 6), jadwal_cek - time.time())))
+
+            # 2. Cek setup setiap candle 15m tutup
             if time.time() >= jadwal_cek:
+                jadwal_cek = waktu_cek_berikut()
                 if state["setups"]:
                     print(f"[INFO] Cek candle 15m | {bot.jam_wib()}")
-                    cek_semua(state)
+                    try:
+                        cek_semua(state)
+                    except Exception as e:
+                        print(f"[ERROR] Cek setup gagal: {type(e).__name__}: {e}")
                     simpan_state(state)
-                jadwal_cek = waktu_cek_berikut()
-            gagal = 0
         except KeyboardInterrupt:
             simpan_state(state)
             print("\n[INFO] Pemantau dihentikan.")
             return
-        except urllib.error.HTTPError as e:
-            gagal += 1
-            print(f"[ERROR] Telegram HTTP {e.code}")
-            if e.code == 409:
-                print("[ERROR] Ada program lain yang juga membaca pesan bot (getUpdates/webhook).")
-            time.sleep(min(60, 5 * gagal))
-        except Exception as e:
-            gagal += 1
-            print(f"[ERROR] {type(e).__name__}: {e}")
-            time.sleep(min(60, 5 * gagal))
-
 
 if __name__ == "__main__":
     main()
