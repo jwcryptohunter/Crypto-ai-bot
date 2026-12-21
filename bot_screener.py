@@ -3,8 +3,8 @@
 """
 Bot Screener Koin Futures Bybit
 ===============================
-Tugas bot: MEMILIH koin yang layak dipantau, bukan membuat setup.
-Setup (entry/TP/SL) tetap dibuat manual dari chart.
+Tugas bot: MEMILIH koin yang layak dipantau. Untuk skor 5/5 bot juga
+menghitung draft setup, tapi keputusan entry tetap dari cek chart manual.
 
 Alur:
   1. Ambil semua pair USDT perpetual dari Bybit (API publik, tanpa key)
@@ -12,12 +12,18 @@ Alur:
   3. Ambil candle 1h & 15m, hitung EMA, RSI, ATR, volume
   4. Nilai tiap koin dengan checklist 5 poin, untuk arah LONG dan SHORT
   5. Kirim daftar kandidat terbaik ke Telegram
+  6. Khusus kandidat skor 5/5: hitung DRAFT SETUP (aturan metode v0.6:
+     searah bias harian, konfluensi 4h, fib 0.5-0.618, SL di luar 0.786 + 0.5 ATR,
+     R:R TP2 >= 2, qty risiko 0.5%) lalu kirim sebagai pesan terpisah,
+     lengkap dengan perintah /pantau siap salin. Dicatat di draft_log.csv.
+     Draft tetap dicek manual di chart sebelum entry.
 
 Hanya pakai library bawaan Python (tidak perlu pip install).
 
 Cara menjalankan:
   python bot_screener.py          -> jalan SEKALI (untuk tes)
   python bot_screener.py --loop   -> jalan OTOMATIS tiap jam (menit ke-1)
+  Saldo untuk hitung qty draft: export SALDO_USDT=300 (di ~/.bashrc), default 300.
 """
 
 import csv
@@ -130,6 +136,28 @@ JAM_RILIS_DICATAT = 48          # rilis makro lebih jauh dari 48 jam tidak dicat
 
 # Koin yang tidak perlu dipantau (stablecoin, dll.)
 KECUALIKAN = {"USDCUSDT", "USDEUSDT", "FDUSDUSDT", "DAIUSDT", "TUSDUSDT"}
+
+# ------------------------------------------------------------
+# DRAFT SETUP OTOMATIS (aturan metode v0.6) untuk kandidat skor 5/5.
+# Hanya hitungan bantu: dikirim sebagai pesan terpisah, TIDAK mengubah
+# skor/watchlist, dan tetap dicek manual (chart) sebelum entry.
+# ------------------------------------------------------------
+DRAFT_SETUP = True
+DRAFT_SKOR_MIN = 5              # hanya kandidat skor 5/5
+SALDO_USDT = float(os.environ.get("SALDO_USDT", "300"))   # saldo Bybit untuk hitung qty
+RISIKO_PERSEN = 0.5             # risiko per trade (% saldo)
+DRAFT_SWING_1H = 30             # cari swing high/low di 30 candle 1h terakhir
+DRAFT_MIN_RENTANG_ATR = 1.5     # swing minimal 1.5x ATR 1h
+DRAFT_SL_ATR = 0.5              # SL = level batal (fib 0.786) + 0.5 ATR 1h
+DRAFT_MIN_RR = 2.0              # R:R ke TP2 (target utama) minimal 1:2
+DRAFT_JAM_BERLAKU = 8           # masa berlaku perintah /pantau (jam)
+DRAFT_JEDA_JAM = 6              # koin+arah yang sama tidak dikirim ulang dalam 6 jam
+DRAFT_PIVOT_K = 3               # pivot 4h: lebih tinggi/rendah dari 3 candle kiri & kanan
+DRAFT_MIN_SENTUHAN = 2          # S&R 4h dianggap kuat bila disentuh minimal 2 kali
+FILE_LOG_DRAFT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "draft_log.csv")
+KOLOM_LOG_DRAFT = ["waktu_wib", "ts_ms", "simbol", "arah", "harga", "zona_bawah", "zona_atas",
+                   "batal", "sl", "tp1", "tp2", "rr_tp1", "rr_tp2", "qty", "risiko_usdt",
+                   "konfluensi", "bias_harian", "peringatan"]
 
 
 # ============================================================
@@ -830,8 +858,242 @@ def jalankan_sekali(state):
     if not longs and not shorts and not KIRIM_JIKA_KOSONG:
         print("[INFO] Tidak ada kandidat, pesan Telegram tidak dikirim.")
         return True, "", False
-    return True, "", kirim_telegram(pesan)
+    terkirim = kirim_telegram(pesan)
+    kirim_draft(longs, shorts, konteks, state)     # pesan terpisah, hanya untuk 5/5
+    return True, "", terkirim
 
+
+
+# ============================================================
+# 6b. DRAFT SETUP OTOMATIS 5/5 (aturan metode v0.6)
+# ============================================================
+def ambil_info_instrumen(simbol):
+    """tickSize, qtyStep, minOrderQty dari Bybit. None jika gagal."""
+    r = bybit_get("/v5/market/instruments-info", {"category": "linear", "symbol": simbol})
+    try:
+        i = r["list"][0]
+        return {"tick": float(i["priceFilter"]["tickSize"]),
+                "step": float(i["lotSizeFilter"]["qtyStep"]),
+                "min_qty": float(i["lotSizeFilter"]["minOrderQty"])}
+    except (TypeError, KeyError, IndexError, ValueError):
+        return None
+
+
+def bulat_ke(nilai, langkah, arah="dekat"):
+    """Bulatkan ke kelipatan langkah (tick/qtyStep). arah: dekat | bawah | atas."""
+    if not langkah or langkah <= 0:
+        return nilai
+    n = nilai / langkah
+    n = (int(n + 1e-9) if arah == "bawah" else
+         -int(-n + 1e-9) if arah == "atas" else round(n))
+    desimal = max(0, len(f"{langkah:.10f}".rstrip("0").split(".")[1]))
+    return round(n * langkah, desimal)
+
+
+def desimal_tick(tick):
+    """Jumlah angka di belakang koma sesuai tickSize (0.01 -> 2)."""
+    t = f"{tick:.10f}".rstrip("0")
+    return len(t.split(".")[1]) if "." in t else 0
+
+
+def pivot_4h(c4, k=DRAFT_PIVOT_K):
+    """Daftar harga pivot high & low 4h (calon S&R)."""
+    level = []
+    for i in range(k, len(c4) - k):
+        sekitar = c4[i - k:i] + c4[i + 1:i + k + 1]
+        if all(c4[i]["high"] > c["high"] for c in sekitar):
+            level.append(c4[i]["high"])
+        if all(c4[i]["low"] < c["low"] for c in sekitar):
+            level.append(c4[i]["low"])
+    return level
+
+
+def cari_swing(c1h, arah):
+    """
+    Swing 1h terakhir searah tren.
+    LONG : swing high = high tertinggi 30 candle terakhir, swing low = low terendah
+           di 48 candle SEBELUM high itu. SHORT kebalikannya.
+    Mengembalikan (swing_awal, swing_akhir) atau None.
+    """
+    n = len(c1h)
+    awal = max(0, n - DRAFT_SWING_1H)
+    if arah == "LONG":
+        i_ujung = max(range(awal, n), key=lambda i: c1h[i]["high"])
+        sebelum = c1h[max(0, i_ujung - 48):i_ujung + 1]
+        return min(c["low"] for c in sebelum), c1h[i_ujung]["high"]
+    i_ujung = min(range(awal, n), key=lambda i: c1h[i]["low"])
+    sebelum = c1h[max(0, i_ujung - 48):i_ujung + 1]
+    return max(c["high"] for c in sebelum), c1h[i_ujung]["low"]
+
+
+def susun_draft(k, arah, konteks):
+    """
+    Hitung draft setup fib pullback untuk satu kandidat 5/5.
+    Mengembalikan (draft, alasan_dilewati). Salah satunya None.
+    """
+    bias = (konteks or {}).get("bias", "")
+    if bias and bias != "NETRAL" and bias != arah:
+        return None, f"melawan bias harian {bias}"
+
+    c1h = ambil_candle(k["simbol"], "60")
+    time.sleep(JEDA_REQUEST)
+    c4 = ambil_candle(k["simbol"], "240")
+    time.sleep(JEDA_REQUEST)
+    info = ambil_info_instrumen(k["simbol"])
+    if not c1h or not c4 or not info:
+        return None, "data 1h/4h/instrumen kurang"
+
+    atr1h = atr(c1h)
+    harga = k["harga"]
+    swing_awal, swing_akhir = cari_swing(c1h, arah)
+    rentang = abs(swing_akhir - swing_awal)
+    if rentang < DRAFT_MIN_RENTANG_ATR * atr1h:
+        return None, "swing 1h terlalu kecil"
+
+    tanda = 1 if arah == "LONG" else -1
+    lv = lambda f: swing_akhir - tanda * f * rentang        # level retracement fib
+    z1, z2, batal = lv(0.5), lv(0.618), lv(0.786)
+    if (harga - batal) * tanda <= 0:
+        return None, "harga sudah tembus fib 0.786 (struktur rusak)"
+
+    # Konfluensi TF besar (4h) di sekitar zona
+    toleransi = 0.5 * atr1h
+    zb, za = min(z1, z2) - toleransi, max(z1, z2) + toleransi
+    tutup4 = [c["close"] for c in c4]
+    konfluensi = []
+    for nama, nilai in (("EMA50 4h", ema(tutup4, 50)[-1]), ("EMA200 4h", ema(tutup4, 200)[-1])):
+        if zb <= nilai <= za:
+            konfluensi.append(f"{nama} {format_harga(nilai)}")
+    sentuhan = sum(1 for p in pivot_4h(c4) if zb <= p <= za)
+    if sentuhan >= DRAFT_MIN_SENTUHAN:
+        konfluensi.append(f"S&amp;R 4h ({sentuhan} sentuhan)")
+    if not konfluensi:
+        return None, "tanpa konfluensi 4h di zona"
+
+    tick = info["tick"]
+    zona_bawah = bulat_ke(min(z1, z2), tick)
+    zona_atas = bulat_ke(max(z1, z2), tick)
+    batal = bulat_ke(batal, tick)
+    sl = bulat_ke(batal - tanda * DRAFT_SL_ATR * atr1h, tick, "bawah" if arah == "LONG" else "atas")
+    tp1 = bulat_ke(swing_akhir, tick)
+    tp2 = bulat_ke(swing_akhir + tanda * 0.272 * rentang, tick)
+    if sl <= 0:
+        return None, "SL tidak valid"
+
+    entry = (zona_bawah + zona_atas) / 2
+    risiko_harga = abs(entry - sl)
+    rr1 = abs(tp1 - entry) / risiko_harga
+    rr2 = abs(tp2 - entry) / risiko_harga
+    if rr2 < DRAFT_MIN_RR:
+        return None, f"R:R TP2 hanya {rr2:.1f}"
+
+    # Qty dihitung dari ujung zona TERJAUH dari SL, supaya risiko tidak lewat batas
+    terjauh = zona_atas if arah == "LONG" else zona_bawah
+    risiko_usdt = SALDO_USDT * RISIKO_PERSEN / 100
+    qty = bulat_ke(risiko_usdt / abs(terjauh - sl), info["step"], "bawah")
+    if qty < info["min_qty"]:
+        risiko_min = info["min_qty"] * abs(terjauh - sl)
+        return None, f"ukuran minimum berisiko ${risiko_min:.2f} (> {RISIKO_PERSEN:g}%)"
+
+    perhatian = list(k.get("peringatan", []))
+    if bias in ("", "NETRAL"):
+        perhatian.append("Bias harian NETRAL/kosong: wajib cek chart 4h")
+    jam = (konteks or {}).get("jam_rilis")
+    if jam not in ("", None) and 0 <= jam <= 3:
+        perhatian.append(f"Rilis {konteks.get('rilis', '')} {jam:g} jam lagi: jangan entry sebelum rilis")
+    if datetime.now(WIB).weekday() >= 5:
+        perhatian.append("Akhir pekan: likuiditas tipis")
+
+    return {
+        "simbol": k["simbol"], "arah": arah, "harga": harga, "bias": bias,
+        "swing_awal": swing_awal, "swing_akhir": swing_akhir,
+        "zona_bawah": zona_bawah, "zona_atas": zona_atas, "batal": batal, "sl": sl,
+        "tp1": tp1, "tp2": tp2, "rr1": rr1, "rr2": rr2, "qty": qty,
+        "risiko": qty * abs(terjauh - sl), "nilai": qty * entry,
+        "konfluensi": konfluensi, "peringatan": perhatian,
+        "desimal": desimal_tick(tick),
+    }, None
+
+
+def format_draft(daftar, dilewati):
+    """Pesan Telegram (HTML) untuk draft setup."""
+    p = "📝 <b>DRAFT SETUP 5/5 (aturan v0.6)</b>\n"
+    p += f"📅 {jam_wib()} | saldo ${SALDO_USDT:g}, risiko {RISIKO_PERSEN:g}%\n\n"
+    for d in daftar:
+        h = lambda v, dd=d["desimal"]: f"{v:.{dd}f}"     # presisi sesuai tickSize koin
+        ikon = "🟢" if d["arah"] == "LONG" else "🔴"
+        p += f"{ikon} <b>{d['arah']} {d['simbol']}</b> (harga {h(d['harga'])})\n"
+        p += (f"   Zona entry: {h(d['zona_bawah'])} – {h(d['zona_atas'])} "
+              f"(fib 0.5–0.618 swing 1h {h(d['swing_awal'])} → {h(d['swing_akhir'])})\n")
+        p += f"   SL: {h(d['sl'])} | batal jika tembus {h(d['batal'])} (fib 0.786)\n"
+        p += f"   TP1: {h(d['tp1'])} (R:R {d['rr1']:.1f}) | TP2: {h(d['tp2'])} (R:R {d['rr2']:.1f})\n"
+        p += (f"   Qty: {d['qty']:g} | risiko ≈ ${d['risiko']:.2f} | "
+              f"nilai ≈ ${d['nilai']:.0f} (margin 10x ≈ ${d['nilai'] / 10:.0f})\n")
+        p += f"   ✅ Konfluensi: {', '.join(d['konfluensi'])}\n"
+        if d["bias"] in ("LONG", "SHORT"):
+            p += f"   ✅ Searah bias harian {d['bias']}\n"
+        for w in d["peringatan"]:
+            p += f"   ⚠️ {w.replace('&', '&amp;').replace('<', '&lt;')}\n"
+        p += (f"   Pantau: <code>/pantau {d['simbol']} {d['arah'].lower()} zona "
+              f"{h(d['zona_bawah'])}-{h(d['zona_atas'])} batal {h(d['batal'])} "
+              f"tp {h(d['tp1'])} sl {h(d['sl'])} jam {DRAFT_JAM_BERLAKU}</code>\n\n")
+    if dilewati:
+        p += "⏭️ <b>5/5 dilewati:</b> " + "; ".join(dilewati) + "\n\n"
+    p += ("📸 Kirim screenshot chart 15m &amp; 4h ke forum setup crypto untuk cek terakhir. "
+          "Draft = hitungan otomatis, bukan perintah entry. Satu order + SL, TP parsial "
+          "diatur dari tab Posisi setelah terisi.")
+    return p
+
+
+def catat_draft(daftar, konteks):
+    ts_ms = int(time.time() * 1000) // 900_000 * 900_000
+    baru = not os.path.exists(FILE_LOG_DRAFT)
+    try:
+        with open(FILE_LOG_DRAFT, "a", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            if baru:
+                w.writerow(KOLOM_LOG_DRAFT)
+            for d in daftar:
+                w.writerow([jam_wib(), ts_ms, d["simbol"], d["arah"], d["harga"],
+                            d["zona_bawah"], d["zona_atas"], d["batal"], d["sl"],
+                            d["tp1"], d["tp2"], round(d["rr1"], 2), round(d["rr2"], 2),
+                            d["qty"], round(d["risiko"], 2),
+                            " | ".join(x.replace("&amp;", "&") for x in d["konfluensi"]),
+                            (konteks or {}).get("bias", ""), " | ".join(d["peringatan"])])
+    except Exception as e:
+        print(f"[PERINGATAN] Gagal menulis {FILE_LOG_DRAFT}: {e}")
+
+
+def kirim_draft(longs, shorts, konteks, state):
+    """Susun & kirim draft untuk kandidat 5/5. Tidak pernah menghentikan screener."""
+    if not DRAFT_SETUP:
+        return
+    try:
+        jeda = state.setdefault("draft_terkirim", {})
+        sekarang = time.time()
+        for kunci in [k for k, t in jeda.items() if sekarang - t > DRAFT_JEDA_JAM * 3600]:
+            del jeda[kunci]
+        daftar, dilewati = [], []
+        for arah, kandidat in (("LONG", longs), ("SHORT", shorts)):
+            for k in kandidat:
+                if k["skor"] < DRAFT_SKOR_MIN or f"{k['simbol']}|{arah}" in jeda:
+                    continue
+                draft, alasan = susun_draft(k, arah, konteks)
+                if draft:
+                    daftar.append(draft)
+                    print(f"[DRAFT] {k['simbol']} {arah}: zona {draft['zona_bawah']}-{draft['zona_atas']}, "
+                          f"SL {draft['sl']}, R:R TP2 {draft['rr2']:.1f}")
+                else:
+                    dilewati.append(f"{k['simbol']} {arah} ({alasan})")
+                    print(f"[DRAFT] {k['simbol']} {arah} dilewati: {alasan}")
+                jeda[f"{k['simbol']}|{arah}"] = sekarang
+        if not daftar and not dilewati:
+            return
+        if daftar:
+            catat_draft(daftar, konteks)
+        kirim_telegram(format_draft(daftar, dilewati))
+    except Exception as e:
+        print(f"[PERINGATAN] Draft setup gagal: {type(e).__name__}: {e}")
 
 # ============================================================
 # 7. PENGAWAS: PERINGATAN GAGAL & LAPORAN "BOT AKTIF"
